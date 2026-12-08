@@ -18,11 +18,11 @@ the menu itself) can call the same code.
   ╭──────────────────────────────────────────────────────────────╮
   │  Token Harbor · Auto-Rotator                                 │
   ╰──────────────────────────────────────────────────────────────╯
-  Proxy    ● Running (127.0.0.1:8080)   Requests: 142 (3 rotated)
-  Wallet   5 keys (2 healthy, 3 exhausted)   Active: thk_live_…K-n5
+  ● Proxy    Running (127.0.0.1:8080)   Requests: 142 · Rotations: 3
+  ● Wallet   5 healthy · 3 exhausted    Active: thk_live_…K-n5
   ──────────────────────────────────────────────────────────────
 
-   1  Proxy Control        start, stop, or view proxy stats
+   1  Proxy Control        start, stop, or view live requests
    2  My Keys              add, remove, view quotas
    3  Doctor               check proxy & agent connections
    4  Backup & Restore     export or import your wallet
@@ -34,11 +34,14 @@ the menu itself) can call the same code.
   ❯
 ```
 
-The menu is a dashboard. **Proxy** shows whether the engine is up, the listener,
-and the lifetime request/rotation counters (from
-`~/.tokenharbor/proxy-stats.json`). **Wallet** counts keys as healthy or
-exhausted from their last known allowance — the same number the wallet list
-shows. The longer command tail lives behind `h` and `t help --all`.
+The menu is a dashboard. The **Proxy** row leads with a green `●` while the
+engine is up (red `○` when stopped) and shows the listener plus the lifetime
+request/rotation counters (from `~/.tokenharbor/proxy-stats.json`). The
+**Wallet** row leads with a green `●` while any key is healthy, then counts
+`N healthy · M exhausted` and names the **Active** key in bright cyan. Health is
+read from each key's `last_used_pct` in `keys.json` — the same number My Keys
+shows — so a live 429 is written back and the two screens never disagree. The
+longer command tail lives behind `h` and `t help --all`.
 
 Inside the menu you can type a **number** or **any command name** — with or
 without the leading `t`. The menu uses the **same dispatcher as the shell**, so
@@ -61,7 +64,8 @@ tomorrow, it is reachable from the menu the same day.
 ### Menu items
 
 - **1 Proxy Control** — stopped: offers to start; running: shows the live
-  counters and offers stop or restart.
+  counters and offers **watch** (last few requests), stop or restart. The
+  continuous stream itself is `t proxy watch` (below).
 - **2 My Keys** — the wallet: add/remove/rename and per-key quotas. Manual
   switching is still there (`s` on a key), but when the proxy is running it asks
   first: `! Proxy is running. It rotates automatically. Switch manually anyway?
@@ -563,21 +567,34 @@ x-th-free-resets: 2026-12-15T08:23:38Z
 
 `t proxy start` runs a small OpenAI-compatible proxy on `127.0.0.1:8080` so one
 client can spread its traffic across the whole wallet. It is the first menu
-item: **1 Proxy Control** (start, stop, restart, stats).
+item: **1 Proxy Control** (start, stop, restart, watch).
 
 - Requests are forwarded to the gateway with the **active** key; the response is
   piped straight back, so streamed (`text/event-stream`) replies arrive chunk by
   chunk exactly as the upstream sends them.
+- The request body is **buffered** before forwarding, so a 429 can replay the
+  exact same bytes with the next key — never a stream that has already been
+  consumed.
 - On a **429** the key is marked exhausted (its `last_used_pct` becomes 100 and
-  the 429’s reset date is kept) and the same request is retried with the next
-  healthy key from `keys.json`. The client never sees the 429 unless **every**
-  key is spent — then it gets a 429 of its own.
+  the 429’s reset date is kept) and the same request is retried **immediately**
+  with the next healthy key from `keys.json` — no timers, no artificial delay.
+  The client never sees the 429 unless **every** key is spent.
 - A key counts as healthy unless it is already spent and has not reset yet.
-- `t proxy start` backs up `~/.config/opencode/opencode.json` to
-  `opencode.json.proxy.bak`, rewrites the `tokenharbor` provider to
+- **Timeouts:** if the gateway accepts the connection but never answers, the
+  engine aborts at `TH_PROXY_TIMEOUT_MS` (default 30s) and returns
+  `504 Gateway Timeout` — it never waits forever. A socket that dies mid-stream
+  is closed quietly and the engine keeps serving the next request.
+- **All keys spent:** the client gets a clean, explicit JSON error OpenCode can
+  show:
+  `{"error":{"message":"All Token Harbor keys are exhausted.","type":"quota_exceeded"}}`.
+- **Zero-config:** if `~/.config/opencode/opencode.json` does not exist,
+  `t proxy start` creates it already pointed at the proxy (and `t proxy stop`
+  removes the file it invented). The original is backed up to
+  `opencode.json.proxy.bak` **once** — repeated starts never overwrite it.
+- `t proxy start` rewrites the `tokenharbor` provider to
   `baseURL http://127.0.0.1:8080/v1` with the placeholder key `proxy`, restarts
   the opencode service if it is running, and holds a Termux wake-lock.
-- `t proxy stop` kills the engine, restores `opencode.json` from the backup,
+- `t proxy stop` kills the engine, restores (or removes) `opencode.json`,
   restarts opencode, and releases the wake-lock.
 
 ### Request tracking
@@ -596,11 +613,24 @@ form:
 
 ```
 [2026-12-08T22:14:03.512Z] POST /v1/chat/completions → 429 (key: …AAAA) rotating to …BBBB
-[2026-12-08T22:14:03.614Z] POST /v1/chat/completions → 200 (key: …BBBB)
+[2026-12-08T22:14:03.614Z] POST /v1/chat/completions → 200 (key: …BBBB) 340ms
 ```
 
+`t proxy watch` follows that file live — it seeds with the last few requests and
+then prints each new one as it happens (Ctrl-C to stop):
+
+```
+[21:03:00] 200 · key: …K-n5 · 340ms
+[21:04:12] 429 · key: …K-n5 (rotating to …ktFE)
+[21:04:12] 200 · key: …ktFE · 410ms
+```
+
+`t proxy watch --once` prints the tail and exits (handy in scripts). The
+interactive **1 Proxy Control** screen offers the same snapshot as `w`.
+
 State lives in `~/.tokenharbor/proxy.json` + `proxy.pid`; `TH_PROXY_PORT`
-overrides the port (tests use it).
+overrides the port and `TH_PROXY_TIMEOUT_MS` the gateway timeout (tests use
+both).
 
 ## Safety model
 

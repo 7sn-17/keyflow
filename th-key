@@ -11,6 +11,7 @@
  *
  * Commands (menu)
  *   proxy start|stop|status  local auto-rotating API proxy (item 1)
+ *   proxy watch            follow requests live (status · key · latency)
  *   keys                     the wallet: add, remove, quotas (item 2)
  *   doctor                   check the proxy + every link in the chain (item 3)
  *   backup                   export or import the wallet (item 4)
@@ -63,7 +64,7 @@ const { execFileSync } = require('node:child_process');
 
 const HOME = os.homedir();
 const GATEWAY = (process.env.TOKENHARBOR_GATEWAY || 'https://tokenharbor.ai').replace(/\/+$/, '');
-const VERSION = '1.3.0';
+const VERSION = '1.3.1';
 
 // Piping into `head`/`less` closes stdout early; that is not an error.
 for (const stream of [process.stdout, process.stderr]) {
@@ -96,18 +97,23 @@ const P = {
   ocProxyBak: path.join(HOME, '.config', 'opencode', 'opencode.json.proxy.bak'),
 };
 
-// --------------------------------------------------------------- proxy (PoC)
-// A local OpenAI-compatible proxy: `t proxy start|stop|status`. It listens on
-// 127.0.0.1:8080, forwards to the gateway with the active key, streams the
+// ------------------------------------------------------------------- proxy
+// A local OpenAI-compatible proxy: `t proxy start|stop|status|watch`. It listens
+// on 127.0.0.1:8080, forwards to the gateway with the active key, streams the
 // response straight through (SSE included), and on a 429 marks that key spent
-// and retries the same request with the next healthy key from the wallet.
-//
-// Backend only — nothing here is wired into the interactive menu yet.
+// and immediately retries the identical buffered request with the next healthy
+// key. A stuck gateway returns 504; an all-spent wallet returns a clean
+// quota_exceeded JSON error; a dropped socket never crashes the engine.
 const PROXY_HOST = process.env.TH_PROXY_HOST || '127.0.0.1';
 const PROXY_PORT = Number(process.env.TH_PROXY_PORT) || 8080;
 const PROXY_KEY = 'proxy'; // the placeholder opencode sends; the real key is injected here
 const PROXY_URL = `http://${PROXY_HOST}:${PROXY_PORT}`;
 const PROXY_BASE = `${PROXY_URL}/v1`;
+// How long the engine waits for the gateway to answer before giving up (504).
+const PROXY_TIMEOUT_MS = Math.max(100, Number(process.env.TH_PROXY_TIMEOUT_MS) || 30_000);
+// Written to opencode.json.proxy.bak when *we* created opencode.json, so `stop`
+// knows to remove the file it invented instead of restoring a stranger's config.
+const PROXY_BAK_CREATED = '__th_proxy_created_config__';
 
 // Keys this server process has already seen answer 429.
 const PROXY_SPENT = new Set();
@@ -171,6 +177,7 @@ const accent = tone(75, '36');
 const green = tone(114, '32');
 const red = tone(203, '31');
 const yellow = tone(179, '33');
+const cyan = tone(51, '96'); // bright cyan — the active key on the dashboard
 const blue = accent;
 
 const G = {
@@ -1151,6 +1158,28 @@ function walletRecordQuotas(map) {
     if (!q || !q.ok) continue;
     e.last_used_pct = q.used;
     e.last_reset = q.resets;
+    e.last_checked = isoMin();
+    dirty = true;
+  }
+  if (dirty) writeWallet(entries);
+}
+
+/**
+ * A live 429 is proof a key is spent, but `walletRecordQuotas` only writes
+ * successful probes. Persist the verdict here so the dashboard (which reads
+ * the cached `last_used_pct`) agrees with My Keys (which probes live). A later
+ * 200 writes the fresh percentage back, so this heals on its own.
+ */
+function walletRecordExhausted(map) {
+  const entries = readWallet();
+  let dirty = false;
+  for (const e of entries) {
+    const q = map.get(e.key);
+    if (!q || q.kind !== 'exhausted') continue;
+    const resets = q.resets || e.last_reset || null;
+    if (e.last_used_pct === 100 && e.last_reset === resets) continue;
+    e.last_used_pct = 100;
+    e.last_reset = resets;
     e.last_checked = isoMin();
     dirty = true;
   }
@@ -2815,6 +2844,7 @@ async function fetchQuotas(entries) {
     })
   );
   walletRecordQuotas(out);
+  walletRecordExhausted(out);
   return out;
 }
 
@@ -3345,7 +3375,20 @@ async function refreshActiveForMenu() {
   const prevPct = e && Number.isFinite(e.last_used_pct) ? e.last_used_pct : null;
   const prevReset = e && e.last_reset ? Date.parse(e.last_reset) : NaN;
   const p = await gatewayProbe(cur, 'deepseek-v4.1-flash:free', 6000);
-  if (!p.ok) return '';
+  if (!p.ok) {
+    // A 429 means the active key is spent; persist it so the dashboard's wallet
+    // line agrees with what My Keys shows, until a later 200 writes a fresh %.
+    if (Number(p.status) === 429) {
+      try {
+        walletUpsert(cur, {
+          last_used_pct: 100,
+          last_reset: p.resets || (e && e.last_reset) || null,
+          last_checked: isoMin(),
+        });
+      } catch { /* best effort */ }
+    }
+    return '';
+  }
   const used = Number(p.usedPct);
   if (!Number.isFinite(used)) return '';
   let notice = '';
@@ -3878,7 +3921,7 @@ async function cmdUpdate() {
 }
 
 const MENU = [
-  ['1', 'Proxy Control', 'start, stop, or view proxy stats'],
+  ['1', 'Proxy Control', 'start, stop, or view live requests'],
   ['2', 'My Keys', 'add, remove, view quotas'],
   ['3', 'Doctor', 'check proxy & agent connections'],
   ['4', 'Backup & Restore', 'export or import your wallet'],
@@ -3891,9 +3934,27 @@ let MENU_NOTICE = '';
 // subcommand (t add, t switch) do not.
 let INTERACTIVE_MENU = false;
 
-/** A dim label and a value on the dashboard's shared grid. */
-function dashLine(label, value) {
-  console.log(`  ${dim(pad(txt(label), 9))}${value}`);
+/**
+ * A key is exhausted once its last known allowance is spent. `last_used_pct`
+ * is the number My Keys displays; a spent key whose reset window has already
+ * passed is healthy again, exactly as a fresh probe would find it.
+ */
+function entryExhausted(e) {
+  if (!(Number(e.last_used_pct) >= 100)) return false;
+  const r = e.last_reset ? Date.parse(e.last_reset) : NaN;
+  if (Number.isFinite(r) && r <= Date.now()) return false; // the window reset
+  return true;
+}
+
+/** Healthy / exhausted split, shared by the dashboard and proxy screens. */
+function walletHealth(entries) {
+  const exhausted = entries.filter(entryExhausted).length;
+  return { total: entries.length, exhausted, healthy: entries.length - exhausted };
+}
+
+/** One dashboard row: a coloured status dot, a label, then the value. */
+function dashRow(mark, label, value) {
+  console.log(`  ${mark} ${bold(pad(txt(label), 9))}${value}`);
 }
 
 /** The main menu is a dashboard: proxy state on top, wallet health below. */
@@ -3903,18 +3964,23 @@ function renderMenu() {
   const pid = proxyRunning();
   const port = proxyListenPort();
   const stats = readProxyStats();
-  const reqs = `${dim('Requests:')} ${stats.totalRequests} ${dim(`(${stats.totalRotations} rotated)`)}`;
-  if (pid) dashLine('Proxy', `${green(G.dot)} Running (${PROXY_HOST}:${port})   ${reqs}`);
-  else dashLine('Proxy', `${dim(G.ring)} Stopped   ${reqs}`);
+  const reqs = `${dim('Requests:')} ${stats.totalRequests} ${dim('·')} ${dim('Rotations:')} ${stats.totalRotations}`;
+  if (pid) {
+    dashRow(green(G.dot), 'Proxy', `${bold('Running')} ${dim(`(${PROXY_HOST}:${port})`)}   ${reqs}`);
+  } else {
+    dashRow(red(G.ring), 'Proxy', `${red('Stopped')}   ${reqs}`);
+  }
 
   const wallet = readWallet();
-  const spent = wallet.filter((e) => Number(e.last_used_pct) >= 100).length;
-  const healthy = wallet.length - spent;
+  const { healthy, exhausted } = walletHealth(wallet);
   const cur = currentKey();
-  dashLine(
+  dashRow(
+    healthy > 0 ? green(G.dot) : red(G.ring),
     'Wallet',
-    `${wallet.length} key${wallet.length === 1 ? '' : 's'} (${healthy} healthy, ${spent} exhausted)   ${dim('Active:')} ${cur ? shortMask(cur) : red('none')}`
+    `${green(`${healthy} healthy`)} ${dim('·')} ${red(`${exhausted} exhausted`)}    ${dim('Active:')} ${cur ? cyan(shortMask(cur)) : red('none')}`
   );
+  // First-run nudge: the rotation only exists while the engine is up.
+  if (!pid) console.log(`  ${dim(`${G.to} Tip: run`)} ${bold('t proxy start')} ${dim('to auto-rotate keys.')}`);
   if (MENU_NOTICE) console.log(`  ${green(G.ok)} ${dim(MENU_NOTICE)}`);
 
   rule();
@@ -4053,7 +4119,8 @@ async function setupAndLink() {
   // opencode.json — otherwise the linker would undo the proxy baseURL.
   const oc = applyProxyOpencode();
   console.log('');
-  if (oc.ok && oc.changed) ok(`opencode.json → ${PROXY_BASE} · key "${PROXY_KEY}"`);
+  if (oc.ok && oc.created) ok(`opencode.json created → ${PROXY_BASE} · key "${PROXY_KEY}"`);
+  else if (oc.ok && oc.changed) ok(`opencode.json → ${PROXY_BASE} · key "${PROXY_KEY}"`);
   else if (oc.ok && oc.already) info('opencode.json already points at the proxy');
   linkedDoneScreen(linked, 'setup & link');
   if (!proxyRunning()) {
@@ -4265,8 +4332,10 @@ function sendProxy(res, status, body) {
   return res.end(JSON.stringify(body));
 }
 
-const PROXY_429_BODY = { error: { message: 'all keys are exhausted', type: 'rate_limit_error', code: 'rate_limit_exceeded' } };
-const PROXY_502_BODY = { error: { message: 'the gateway could not be reached', type: 'proxy_error', code: 'upstream_unreachable' } };
+// The exact shape OpenCode understands: a clean, self-explanatory JSON error.
+const PROXY_429_BODY = { error: { message: 'All Token Harbor keys are exhausted.', type: 'quota_exceeded' } };
+const PROXY_504_BODY = { error: { message: 'The Token Harbor gateway timed out.', type: 'timeout_error' } };
+const PROXY_502_BODY = { error: { message: 'The gateway could not be reached.', type: 'proxy_error', code: 'upstream_unreachable' } };
 
 /**
  * One client request. The body is buffered so a 429 can be retried with another
@@ -4274,18 +4343,28 @@ const PROXY_502_BODY = { error: { message: 'the gateway could not be reached', t
  * response is piped — so opencode sees SSE chunks the moment they arrive.
  * `stats` is the server's lifetime counter object (requests + rotations); each
  * attempt is written to ~/.tokenharbor/proxy.log in the wallet's short form.
+ *
+ * Hardened for daily use: a gateway that never answers trips a timeout and the
+ * client gets a 504; a socket that dies mid-stream is caught and shut down
+ * quietly; and no path throws out of the request handler.
  */
 function proxyRequest(req, res, stats) {
   const transport = new URL(GATEWAY).protocol === 'https:' ? https : http;
   const upstream = new URL(GATEWAY);
   const method = req.method || 'GET';
   const url = req.url || '/';
+  const started = Date.now(); // latency baseline, written to the log on success
 
+  // Buffer the whole request body up front: a 429 must be replayable byte for
+  // byte with the next key, so the stream must never be consumed in place.
   const chunks = [];
   let ended = false;
   req.on('data', (c) => chunks.push(c));
   req.on('end', () => { ended = true; });
   const bodyReady = () => (ended ? Promise.resolve() : new Promise((r) => { req.once('end', r); req.once('error', r); }));
+
+  // A client that vanishes is not an error worth crashing over.
+  res.on('error', () => { /* the socket is gone; nothing left to say */ });
 
   if (stats) { stats.totalRequests++; saveProxyStats(stats); }
 
@@ -4305,6 +4384,11 @@ function proxyRequest(req, res, stats) {
     }
     const key = ring[idx];
     const nextKey = idx + 1 < ring.length ? ring[idx + 1] : null;
+
+    let timedOut = false;
+    let guard = null;
+    const clearGuard = () => { if (guard) { clearTimeout(guard); guard = null; } };
+
     const proxyReq = transport.request(
       {
         protocol: upstream.protocol,
@@ -4315,7 +4399,11 @@ function proxyRequest(req, res, stats) {
         headers: forwardHeaders(req.headers, key),
       },
       (upRes) => {
+        clearGuard(); // headers arrived — a long stream from here is fine
         const status = upRes.statusCode || 0;
+        // A drop mid-stream must not take the process with it.
+        upRes.on('error', () => { try { res.destroy(); } catch { /* already gone */ } });
+        upRes.on('aborted', () => { try { res.destroy(); } catch { /* already gone */ } });
         if (status === 429) {
           saw429 = true;
           upRes.resume();
@@ -4323,22 +4411,43 @@ function proxyRequest(req, res, stats) {
           markSpent(key, headerOf(upRes.headers, 'x-th-free-resets'));
           if (nextKey && stats) { stats.totalRotations++; saveProxyStats(stats); }
           proxyLog(`${method} ${url} → 429 (key: ${proxyKeyMask(key)})${nextKey ? ` rotating to ${proxyKeyMask(nextKey)}` : ''}`);
-          bodyReady().then(() => attempt(idx + 1));
+          // Rotate at once: the body is already buffered, so there is nothing
+          // to wait for — no timer, no delay before the next key is tried.
+          if (ended) attempt(idx + 1);
+          else bodyReady().then(() => attempt(idx + 1));
           return;
         }
         recordQuota(key, upRes);
-        proxyLog(`${method} ${url} → ${status} (key: ${proxyKeyMask(key)})`);
-        res.writeHead(status, clientHeaders(upRes.headers));
-        if (typeof res.flushHeaders === 'function') res.flushHeaders();
+        proxyLog(`${method} ${url} → ${status} (key: ${proxyKeyMask(key)}) ${Date.now() - started}ms`);
+        try {
+          res.writeHead(status, clientHeaders(upRes.headers));
+          if (typeof res.flushHeaders === 'function') res.flushHeaders();
+        } catch { try { res.destroy(); } catch { /* already gone */ } return; }
         res.on('close', () => { try { upRes.destroy(); } catch { /* gone */ } });
         upRes.pipe(res);
       }
     );
+
+    // Time to first byte: if the gateway hangs, abort and answer 504 rather
+    // than letting the client wait forever. Cleared as soon as headers arrive.
+    guard = setTimeout(() => {
+      timedOut = true;
+      try { proxyReq.destroy(new Error('upstream timeout')); } catch { /* gone */ }
+    }, PROXY_TIMEOUT_MS);
+    if (guard.unref) guard.unref();
+
     proxyReq.on('error', () => {
-      if (idx + 1 < ring.length) return bodyReady().then(() => attempt(idx + 1));
-      proxyLog(`${method} ${url} → 502 (upstream error)`);
+      clearGuard();
+      if (res.headersSent) { try { res.destroy(); } catch { /* already gone */ } return; }
+      if (timedOut) {
+        proxyLog(`${method} ${url} → 504 (upstream timeout) ${Date.now() - started}ms`);
+        return sendProxy(res, 504, PROXY_504_BODY);
+      }
+      if (idx + 1 < ring.length) return ended ? attempt(idx + 1) : bodyReady().then(() => attempt(idx + 1));
+      proxyLog(`${method} ${url} → ${saw429 ? 429 : 502} (${saw429 ? 'all keys exhausted' : 'upstream error'}) ${Date.now() - started}ms`);
       sendProxy(res, saw429 ? 429 : 502, saw429 ? PROXY_429_BODY : PROXY_502_BODY);
     });
+
     if (first) {
       first = false;
       req.pipe(proxyReq); // stream the request straight through
@@ -4370,6 +4479,18 @@ function runProxyServer() {
     }
   });
   server.on('error', (e) => { proxyLog(`listen failed: ${e && e.message}`); process.exit(1); });
+  // A malformed client request must not kill the daemon.
+  server.on('clientError', (err, socket) => {
+    proxyLog(`client error: ${err && err.code ? err.code : 'parse'}`);
+    try { socket.end('HTTP/1.1 400 Bad Request\r\n\r\n'); } catch { /* already gone */ }
+  });
+  // Last-resort guards: whatever happens, the engine keeps serving.
+  process.on('uncaughtException', (e) => {
+    proxyLog(`uncaught exception: ${(e && e.stack ? e.stack.split('\n')[0] : String(e))}`);
+  });
+  process.on('unhandledRejection', (e) => {
+    proxyLog(`unhandled rejection: ${(e && (e.message || e)) || e}`);
+  });
   server.listen(PROXY_PORT, PROXY_HOST, () => {
     fs.mkdirSync(path.dirname(P.proxyPid), { recursive: true });
     fs.writeFileSync(P.proxyPid, `${process.pid}\n`, { mode: 0o600 });
@@ -4440,9 +4561,38 @@ function rewriteOpencodeForProxy(json) {
   return changed;
 }
 
+/** A minimal but complete opencode config, already aimed at the proxy. */
+function freshOpencodeConfig() {
+  return {
+    $schema: 'https://opencode.ai/config.json',
+    provider: {
+      tokenharbor: {
+        npm: '@ai-sdk/openai-compatible',
+        name: 'Token Harbor',
+        options: { baseURL: PROXY_BASE, apiKey: PROXY_KEY },
+        models: { 'deepseek-v4.1-flash:free': { name: 'DeepSeek V4.1 Flash (Free)' } },
+      },
+    },
+  };
+}
+
 function applyProxyOpencode() {
   const file = P.opencode;
-  if (!fs.existsSync(file)) return { ok: false, reason: 'absent', file };
+  // Zero-config: no opencode.json yet? Write one that already points at us, and
+  // leave a marker so `stop` removes the file we invented rather than restoring
+  // someone else's config.
+  if (!fs.existsSync(file)) {
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(P.ocProxyBak, `${PROXY_BAK_CREATED}\n`, { mode: 0o600 });
+      fs.chmodSync(P.ocProxyBak, 0o600);
+      fs.writeFileSync(file, `${JSON.stringify(freshOpencodeConfig(), null, 2)}\n`, { mode: 0o600 });
+      fs.chmodSync(file, 0o600);
+      return { ok: true, file, changed: true, created: true, already: false };
+    } catch (e) {
+      return { ok: false, reason: 'unwritable', file, error: e && e.message };
+    }
+  }
   let before;
   try { before = fs.readFileSync(file, 'utf8'); } catch { return { ok: false, reason: 'unreadable', file }; }
   let json;
@@ -4450,6 +4600,8 @@ function applyProxyOpencode() {
   const already = before.includes(PROXY_HOST) && before.includes(`:${PROXY_PORT}`);
   rewriteOpencodeForProxy(json);
   const out = `${JSON.stringify(json, null, 2)}\n`;
+  // Back up the original once, and only once — a second start must never
+  // overwrite the pre-proxy config with an already-proxied one.
   if (!already && !fs.existsSync(P.ocProxyBak)) {
     fs.mkdirSync(path.dirname(P.ocProxyBak), { recursive: true });
     fs.writeFileSync(P.ocProxyBak, before, { mode: 0o600 });
@@ -4462,9 +4614,16 @@ function applyProxyOpencode() {
 function restoreProxyOpencode() {
   if (!fs.existsSync(P.ocProxyBak)) return { restored: false };
   try {
+    const bak = fs.readFileSync(P.ocProxyBak, 'utf8');
+    if (bak.trim() === PROXY_BAK_CREATED) {
+      // We created opencode.json; removing it restores the original "absent".
+      try { fs.rmSync(P.opencode, { force: true }); } catch { /* gone */ }
+      fs.unlinkSync(P.ocProxyBak);
+      return { restored: true, removed: true };
+    }
     fs.copyFileSync(P.ocProxyBak, P.opencode);
     fs.unlinkSync(P.ocProxyBak);
-    return { restored: true };
+    return { restored: true, removed: false };
   } catch (e) {
     return { restored: false, error: e && e.message };
   }
@@ -4498,8 +4657,9 @@ async function cmdProxyStart() {
   }
   const oc = applyProxyOpencode();
   if (!oc.ok) {
-    if (oc.reason === 'absent') warn(`opencode.json not found — point your client at ${PROXY_BASE}`);
-    else warn(`opencode.json left alone (${oc.reason})`);
+    warn(`opencode.json left alone (${oc.reason})`);
+  } else if (oc.created) {
+    ok(`opencode.json created → ${PROXY_BASE} · key "${PROXY_KEY}"`);
   } else if (oc.changed) {
     ok(`opencode.json → ${PROXY_BASE} · key "${PROXY_KEY}"`);
   } else if (oc.already) {
@@ -4525,7 +4685,8 @@ async function cmdProxyStop() {
   try { fs.rmSync(P.proxyPid, { force: true }); } catch { /* gone */ }
   try { fs.rmSync(P.proxyState, { force: true }); } catch { /* gone */ }
   const r = restoreProxyOpencode();
-  if (r.restored) ok('opencode.json restored from backup');
+  if (r.restored && r.removed) ok('opencode.json removed (the proxy had created it)');
+  else if (r.restored) ok('opencode.json restored from backup');
   else info('no opencode.json backup to restore');
   wakeLock(false);
   await applyOpencodeRestart('gateway config');
@@ -4551,13 +4712,128 @@ async function cmdProxyStatus() {
   const cur = currentKey();
   field('active', cur ? tag(cur) : dim('<none>'));
   const wallet = readWallet();
-  const spent = wallet.filter((e) => Number(e.last_used_pct) >= 100).length;
-  field('wallet', `${wallet.length} key${wallet.length === 1 ? '' : 's'}${spent ? ` · ${spent} exhausted` : ''}`);
+  const health = walletHealth(wallet);
+  field('wallet', `${wallet.length} key${wallet.length === 1 ? '' : 's'} · ${health.healthy} healthy · ${health.exhausted} exhausted`);
   const stats = readProxyStats();
   field('requests', `${stats.totalRequests} total · ${stats.totalRotations} rotated`);
   field('log', P.proxyLog.replace(HOME, '~'));
   field('opencode', fs.existsSync(P.ocProxyBak) ? `${green(G.ok)} proxied · backup saved` : `${dim(G.ring)} direct`);
   return 0;
+}
+
+const WATCH_TAIL = 8;
+
+/**
+ * Reformat one raw proxy.log line the way `t proxy watch` shows it:
+ *   [21:03:00] 200 · key: …K-n5 · 340ms
+ *   [21:04:12] 429 · key: …K-n5 (rotating to …ktFE)
+ * Returns null for blank lines; lifecycle lines (listening, stopping) are dimmed.
+ */
+function watchLine(raw) {
+  const line = String(raw || '');
+  const ts = (line.match(/^\[([^\]]+)\]/) || [])[1] || '';
+  const clock = /\d{2}:\d{2}:\d{2}/.test(ts) ? ts.slice(11, 19) : ts.slice(0, 8);
+  const m = line.match(/^\[[^\]]+\]\s+\S+\s+\S+\s+(?:→|->)\s+(\d{3})\s+\(key:\s*([^)\s]+)\)(.*)$/);
+  if (!m) {
+    const rest = line.replace(/^\[[^\]]+\]\s*/, '').trim();
+    if (!rest) return null;
+    return `  ${dim(`[${clock}]`)} ${dim(rest)}`;
+  }
+  const [, status, key, rest] = m;
+  const code = Number(status);
+  const paint = code === 429 || code >= 500 ? red : code >= 400 ? yellow : green;
+  let out = `  ${dim(`[${clock}]`)} ${paint(status)} ${dim('·')} ${dim('key:')} ${key}`;
+  const rot = rest.match(/rotating to\s+(\S+)/);
+  if (rot) out += ` ${dim(`(rotating to ${rot[1]})`)}`;
+  const ms = rest.match(/(\d+)\s*ms/);
+  if (ms) out += ` ${dim(`· ${ms[1]}ms`)}`;
+  return out;
+}
+
+/** Print the last `n` request lines; returns how many were shown. */
+function printRecentRequests(n = 10) {
+  let text;
+  try { text = fs.readFileSync(P.proxyLog, 'utf8'); } catch { return 0; }
+  let shown = 0;
+  for (const l of text.split('\n').filter((l) => l.trim()).slice(-n)) {
+    const out = watchLine(l);
+    if (out) { console.log(out); shown++; }
+  }
+  return shown;
+}
+
+/**
+ * `t proxy watch [n] [--once]`: follow ~/.tokenharbor/proxy.log and print each
+ * attempt in a short, colourised form. Seeds with the last few requests, then
+ * tails new lines every 300ms. Ctrl-C (or SIGTERM) stops it cleanly.
+ */
+async function cmdProxyWatch(args = []) {
+  const pid = proxyRunning();
+  const port = proxyListenPort();
+  const once = args.includes('--once');
+  let tailN = WATCH_TAIL;
+  for (const a of args) {
+    const n = Number(a);
+    if (Number.isFinite(n) && n > 0) tailN = Math.min(200, Math.floor(n));
+  }
+
+  head('proxy · watch', pid ? `${PROXY_HOST}:${port}` : 'stopped');
+  console.log('');
+  if (once) {
+    if (!printRecentRequests(tailN)) console.log(`  ${dim('no requests logged yet')}`);
+    return 0;
+  }
+  console.log(`  ${dim(`watching ${P.proxyLog.replace(HOME, '~')} — Ctrl-C to stop`)}`);
+  if (!pid) console.log(`  ${yellow('!')} the proxy is not running — new lines appear when it starts`);
+  console.log('');
+
+  // Seed with the tail of the file, then follow from its current size.
+  let offset = 0;
+  try {
+    const buf = fs.readFileSync(P.proxyLog);
+    offset = buf.length;
+    for (const l of buf.toString('utf8').split('\n').filter((l) => l.trim()).slice(-tailN)) {
+      const out = watchLine(l);
+      if (out) console.log(out);
+    }
+  } catch { offset = 0; }
+  if (offset) console.log('');
+
+  let carry = '';
+  const pump = () => {
+    let st;
+    try { st = fs.statSync(P.proxyLog); } catch { return; }
+    if (st.size < offset) { offset = 0; carry = ''; } // truncated or rotated
+    if (st.size === offset) return;
+    let fd = null;
+    try {
+      fd = fs.openSync(P.proxyLog, 'r');
+      const len = st.size - offset;
+      const buf = Buffer.alloc(len);
+      fs.readSync(fd, buf, 0, len, offset);
+      offset = st.size;
+      const parts = (carry + buf.toString('utf8')).split('\n');
+      carry = parts.pop() || '';
+      for (const l of parts) {
+        if (!l.trim()) continue;
+        const out = watchLine(l);
+        if (out) console.log(out);
+      }
+    } catch { /* the file vanished mid-read */ }
+    finally { if (fd !== null) { try { fs.closeSync(fd); } catch { /* ignore */ } } }
+  };
+
+  return new Promise((resolve) => {
+    const timer = setInterval(pump, 300);
+    const stop = () => {
+      clearInterval(timer);
+      console.log('');
+      console.log(`  ${dim('stopped watching')}`);
+      resolve(0);
+    };
+    process.once('SIGINT', stop);
+    process.once('SIGTERM', stop);
+  });
 }
 
 /**
@@ -4583,8 +4859,8 @@ async function proxyScreen() {
     console.log(`  ${dim(pad('requests', 9))}${stats.totalRequests} total · ${stats.totalRotations} rotated`);
     console.log(`  ${dim(pad('log', 9))}${P.proxyLog.replace(HOME, '~')}`);
     const wallet = readWallet();
-    const spent = wallet.filter((e) => Number(e.last_used_pct) >= 100).length;
-    console.log(`  ${dim(pad('wallet', 9))}${wallet.length} key${wallet.length === 1 ? '' : 's'} · ${spent} exhausted`);
+    const health = walletHealth(wallet);
+    console.log(`  ${dim(pad('wallet', 9))}${wallet.length} key${wallet.length === 1 ? '' : 's'} · ${green(`${health.healthy} healthy`)} ${dim('·')} ${red(`${health.exhausted} exhausted`)}`);
     console.log(`  ${dim(pad('opencode', 9))}${fs.existsSync(P.ocProxyBak) ? `${green(G.ok)} proxied` : `${dim(G.ring)} direct`}`);
     console.log('');
 
@@ -4599,6 +4875,7 @@ async function proxyScreen() {
       return 0;
     }
 
+    console.log(`  ${accent('w')}  watch     ${dim('show the last few requests')}`);
     console.log(`  ${accent('s')}  stop      ${dim('kill the proxy and restore opencode.json')}`);
     console.log(`  ${accent('r')}  restart   ${dim('stop, then start again')}`);
     console.log(`  ${accent('q')}  back`);
@@ -4618,7 +4895,14 @@ async function proxyScreen() {
       await cmdProxyStart();
       return 0;
     }
-    await hold('warn', `no option "${choice}" — s, r or q`);
+    if (choice === 'w') {
+      console.log('');
+      if (!printRecentRequests(10)) console.log(`  ${dim('no requests logged yet')}`);
+      await holdPrompt();
+      console.log('');
+      continue;
+    }
+    await hold('warn', `no option "${choice}" — s, r, w or q`);
     console.log('');
   }
 }
@@ -4628,8 +4912,9 @@ async function cmdProxy(args) {
   if (sub === 'start') return cmdProxyStart();
   if (sub === 'stop') return cmdProxyStop();
   if (sub === 'status') return cmdProxyStatus();
+  if (sub === 'watch') return cmdProxyWatch(args.slice(1));
   if (sub === '__serve') return runProxyServer();
-  throw new UserError('usage: t proxy start | stop | status');
+  throw new UserError('usage: t proxy start | stop | status | watch [n] [--once]');
 }
 
 // ----------------------------------------------------------------------- main
@@ -4652,6 +4937,7 @@ function parseArgs(argv) {
     else if (a === '--fresh') flags.fresh = true;
     else if (a === '--force') flags.force = true;
     else if (a === '--key') flags.keys.push(argv[++i]);
+    else if (a === '--once') rest.push(a); // `t proxy watch --once`
     else if (a === '--help' || a === '-h') rest.push(a);
     else if (a.startsWith('-')) throw new UserError(`unknown flag ${a}`);
     else rest.push(a);
@@ -4716,6 +5002,7 @@ function usage(all = false) {
       ['t proxy start', 'local rotating proxy on 127.0.0.1:8080'],
       ['t proxy stop', 'stop it and restore opencode.json'],
       ['t proxy status', 'is it up, requests served, where it reads keys'],
+      ['t proxy watch', 'follow requests live — status, key, latency'],
     ]],
     ['maintenance', [
       ['t update', 'download and install the latest version'],

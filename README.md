@@ -69,14 +69,19 @@ cd tokenharbor-key
 - **Automatic shutdown** — when you switch keys while opencode is running, it
   offers to stop it, scrub the database, and restart it.
 - **Local rotating proxy** — `t proxy start` runs an OpenAI-compatible proxy on
-  `127.0.0.1:8080` that spreads traffic across the wallet. A 429 marks that key
-  spent and retries the same request with the next healthy key, piping the stream
-  straight through. The dashboard shows lifetime request/rotation counters, and
-  every attempt is logged to `~/.tokenharbor/proxy.log`. `t proxy stop` restores
-  `opencode.json`.
-- **Proxy-centric dashboard** — the main menu shows proxy state, request counts,
-  and wallet health at a glance, with Doctor checking the proxy and each agent's
-  connection.
+  `127.0.0.1:8080` that spreads traffic across the wallet. The request body is
+  buffered, a 429 marks that key spent and retries the identical request with the
+  next healthy key in milliseconds, and the stream is piped straight through. A
+  stuck upstream gets a clean `504`, a mid-stream drop never crashes the engine,
+  and when every key is spent the client gets a tidy `quota_exceeded` JSON error.
+  Zero-config: a missing `opencode.json` is created for you. `t proxy watch`
+  follows the live request log (status · key · latency). `t proxy stop` restores
+  (or removes) `opencode.json`.
+- **Proxy-centric dashboard** — the main menu shows proxy state (green running /
+  red stopped), lifetime request and rotation counts, and `N healthy · M exhausted`
+  wallet health at a glance, with the active key in bright cyan. When the proxy
+  is stopped it prints a one-line `→ Tip: run t proxy start` nudge. Doctor checks
+  the proxy and each agent's connection.
 
 ## Screenshots
 
