@@ -75,9 +75,11 @@ cd tokenharbor-key
   stuck upstream gets a clean `504`, a mid-stream drop never crashes the engine,
   and when every key is spent the client gets a tidy `quota_exceeded` JSON error.
   Zero-config: a missing `opencode.json` is created for you. Proxy Control and
-  `t proxy status` render as cards (STATUS · TRAFFIC · WALLET HEALTH · ROUTING
-  PIPELINE) joined by flow arrows, and `t proxy watch` follows the live request
-  log (`✓ 200 / ↻ 429 · key · latency`). The green `●` in My Keys always marks
+  `t proxy status` open with a centred title and render as cards (STATUS ·
+  TRAFFIC · WALLET HEALTH · ROUTING PIPELINE) joined by flow arrows, sized to the
+  real terminal so the borders always close; WALLET HEALTH is the **average**
+  remaining quota across the wallet, not a key count. `t proxy watch` follows the
+  live request log (`✓ 200 / ↻ 429 · key · latency`). The green `●` in My Keys always marks
   the key the engine is using right now — it moves when the proxy rotates, and
   pressing `s` switches the engine to a key instantly, with no restart.
   `t proxy stop` restores (or removes) `opencode.json`.

@@ -577,10 +577,13 @@ x-th-free-resets: 2026-12-15T08:23:38Z
 `t proxy start` runs a small OpenAI-compatible proxy on `127.0.0.1:8080` so one
 client can spread its traffic across the whole wallet. It is the first menu
 item: **1 Proxy Control** (start, stop, restart, watch), which — like
-`t proxy status` — renders as four rounded **cards** instead of a wall of labels:
+`t proxy status` — opens with a **centred** `Token Harbor · proxy control`
+heading under a divider that is exactly as long as the title (never a
+full-width rule), then four rounded **cards** instead of a wall of labels:
 STATUS and TRAFFIC sit side by side, then full-width WALLET HEALTH and ROUTING
-PIPELINE cards (side by side become stacked below 60 columns). A green `●` marks
-“running”, red `○` “stopped”; each key is joined to an agent by a `──▶` arrow.
+PIPELINE cards (stacked when the window is narrow). A green `●` marks “running”,
+red `○` “stopped”; each key is joined to an agent by a `──▶` arrow. Card widths
+are derived from the real terminal width, so the borders always close.
 
 - Requests are forwarded to the gateway with the **active** key; the response is
   piped straight back, so streamed (`text/event-stream`) replies arrive chunk by
@@ -602,6 +605,11 @@ PIPELINE cards (side by side become stacked below 60 columns). A green `●` mar
 - **All keys spent:** the client gets a clean, explicit JSON error OpenCode can
   show:
   `{"error":{"message":"All Token Harbor keys are exhausted.","type":"quota_exceeded"}}`.
+- The **WALLET HEALTH** card is a true fuel gauge: its bar and `N% total quota
+  remaining` are the **average** remaining quota across every key (a key with no
+  reading yet counts as full), toned green ≥ 50%, yellow ≥ 20%, red below. Six
+  keys at 5% can no longer read as a full tank. The second line names the split:
+  `(5 active, 3 exhausted)`.
 - **Zero-config:** if `~/.config/opencode/opencode.json` does not exist,
   `t proxy start` creates it already pointed at the proxy (and `t proxy stop`
   removes the file it invented). The original is backed up to

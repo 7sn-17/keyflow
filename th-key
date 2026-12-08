@@ -64,7 +64,7 @@ const { execFileSync } = require('node:child_process');
 
 const HOME = os.homedir();
 const GATEWAY = (process.env.TOKENHARBOR_GATEWAY || 'https://tokenharbor.ai').replace(/\/+$/, '');
-const VERSION = '1.3.2';
+const VERSION = '1.3.3';
 
 // Piping into `head`/`less` closes stdout early; that is not an error.
 for (const stream of [process.stdout, process.stderr]) {
@@ -205,7 +205,45 @@ const STEP_DROP = 5; // '│' + four spaces → the column of the step's title
 let STEP = { n: 0, indent: 2 };
 
 const ANSI = /\x1b\[[0-9;]*m/g;
-const len = (s) => String(s).replace(ANSI, '').length;
+
+/**
+ * Display width of one code point. Emoji and CJK glyphs take two terminal
+ * cells; combining marks and joiners take none. This is what keeps the card
+ * borders aligned when a title carries a `⚡` or `⛓`.
+ */
+function charWidth(cp) {
+  if (cp === 0) return 0;
+  if (cp < 32 || (cp >= 0x7f && cp < 0xa0)) return 0; // control
+  if (
+    (cp >= 0x0300 && cp <= 0x036f) || // combining diacritics
+    (cp >= 0xfe00 && cp <= 0xfe0f) || // variation selectors
+    (cp >= 0xfe20 && cp <= 0xfe2f) ||
+    cp === 0x200d // zero-width joiner
+  ) return 0;
+  if (
+    (cp >= 0x1100 && cp <= 0x115f) || // Hangul Jamo
+    (cp >= 0x2e80 && cp <= 0x303e) || // CJK radicals & punctuation
+    (cp >= 0x3041 && cp <= 0x33ff) ||
+    (cp >= 0x3400 && cp <= 0x4dbf) ||
+    (cp >= 0x4e00 && cp <= 0x9fff) ||
+    (cp >= 0xa000 && cp <= 0xa4cf) ||
+    (cp >= 0xac00 && cp <= 0xd7a3) || // Hangul syllables
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0xfe30 && cp <= 0xfe6f) ||
+    (cp >= 0xff00 && cp <= 0xff60) || // fullwidth forms
+    (cp >= 0xffe0 && cp <= 0xffe6) ||
+    (cp >= 0x1f300 && cp <= 0x1faff) || // emoji
+    (cp >= 0x2600 && cp <= 0x26ff)      // misc symbols (⚡ ⛓ …)
+  ) return 2;
+  return 1;
+}
+
+/** Visible width of a string, colour codes ignored and wide glyphs counted. */
+const len = (s) => {
+  let n = 0;
+  for (const ch of String(s).replace(ANSI, '')) n += charWidth(ch.codePointAt(0));
+  return n;
+};
 
 /** Pad to a visible width, ignoring colour codes. */
 function pad(s, n) {
@@ -328,12 +366,28 @@ function rule() {
 /** The traffic-flow arrow that connects a key to an agent. */
 const PIPE = UNI ? '──▶' : '-->';
 
-/** A screen title with no rule under it — the cards carry the structure. */
-function screenTitle(title, right = '') {
-  const left = bold('Token Harbor') + dim(' · ') + title;
-  const gap = IN - len(left) - len(right) - 2;
+/**
+ * The width the proxy screens may use. A real terminal's own column count wins
+ * over `$COLUMNS`, which a shell can leave stale (the cause of a card that
+ * pokes past the right edge). When there is no tty, fall back to COLS.
+ */
+function proxyCols() {
+  const real = OUT_TTY && Number(process.stdout.columns) > 0 ? Number(process.stdout.columns) : 0;
+  return real || COLS;
+}
+
+/**
+ * A centred `Token Harbor · <title>` heading with a divider exactly as long as
+ * the title text, centred directly under it. No full-width rule.
+ */
+function centeredTitle(title) {
+  const text = `Token Harbor · ${title}`;
+  const padL = Math.max(0, Math.floor((proxyCols() - len(text)) / 2));
+  const lead = ' '.repeat(padL);
+  const styled = bold('Token Harbor') + dim(' · ') + title;
   console.log('');
-  console.log(gap > 0 ? `  ${left}${' '.repeat(gap)}${dim(right)}` : `  ${left}`);
+  console.log(lead + styled);
+  console.log(lead + dim((UNI ? '─' : '-').repeat(len(text))));
 }
 
 /** Pad or truncate to exactly `n` visible columns (colour codes preserved). */
@@ -4055,6 +4109,21 @@ function walletHealth(entries) {
   return { total: entries.length, exhausted, healthy: entries.length - exhausted };
 }
 
+/**
+ * The wallet's *real* fuel gauge: the average remaining quota across every key,
+ * as a whole percent. A key with no measurement yet counts as full. This is what
+ * the WALLET HEALTH bar shows — six keys at 5% must not read as a full tank.
+ */
+function walletAverageLeft(entries) {
+  if (!entries.length) return 0;
+  let sum = 0;
+  for (const e of entries) {
+    const used = Number(e.last_used_pct);
+    sum += Number.isFinite(used) ? Math.max(0, Math.min(100, 100 - used)) : 100;
+  }
+  return Math.floor(sum / entries.length);
+}
+
 /** One dashboard row: a coloured status dot, a label, then the value. */
 function dashRow(mark, label, value) {
   console.log(`  ${mark} ${bold(pad(txt(label), 9))}${value}`);
@@ -4890,31 +4959,36 @@ async function renderProxyCards() {
     `${dim(P.proxyLog.replace(HOME, '~'))}`,
   ];
 
-  const gap = 1;
-  const wide = COLS >= 60 && IN >= 40;
-  const leftW = wide ? Math.floor((IN - gap) / 2) : IN;
-  const rightW = wide ? IN - gap - leftW : IN;
-  const status = cardBox(statusTitle, statusBody, leftW);
-  const traffic = cardBox(trafficTitle, trafficBody, rightW);
+  // Two equal cards that fit strictly inside the terminal: the indent (2), the
+  // gap (2) and both cards together must never exceed the real width, and their
+  // combined width matches the full-width cards below so every border lines up.
+  const cols = proxyCols();
+  const indent = 2;
+  const gap = 2;
+  const fullW = Math.max(16, Math.min(IN, cols - 4));
+  const pairTotal = Math.max(16, Math.min(fullW, cols - indent));
+  const cardW = Math.max(8, Math.floor((pairTotal - gap) / 2));
+  const wide = cols >= 46 && fullW >= 40;
   if (wide) {
-    printSide(status, traffic, gap);
+    printSide(cardBox(statusTitle, statusBody, cardW), cardBox(trafficTitle, trafficBody, cardW), gap);
   } else {
-    printStack(status);
+    printStack(cardBox(statusTitle, statusBody, fullW));
     console.log('');
-    printStack(traffic);
+    printStack(cardBox(trafficTitle, trafficBody, fullW));
   }
 
-  // Wallet health: one proportional bar per state.
+  // Wallet health: the average remaining quota across the whole wallet — a real
+  // fuel gauge, not a healthy-key count. Green ≥ 50%, yellow ≥ 20%, red below.
   const total = health.total;
-  const barW = Math.max(10, Math.min(34, IN - 24));
-  const hPct = total ? (health.healthy / total) * 100 : 0;
-  const ePct = total ? (health.exhausted / total) * 100 : 0;
+  const avg = walletAverageLeft(wallet);
+  const barW = Math.max(8, Math.min(34, fullW - 32));
+  const tone = avg >= 50 ? green : avg >= 20 ? yellow : red;
   const walletBody = [
-    `${healthBar(hPct, green, barW)}   ${green(`${health.healthy} healthy keys`)}`,
-    `${healthBar(ePct, red, barW)}   ${red(`${health.exhausted} exhausted keys`)}`,
+    `${healthBar(avg, tone, barW)}   ${tone(`${avg}% total quota remaining`)}`,
+    `${' '.repeat(barW + 3)}${dim(`(${health.healthy} active, ${health.exhausted} exhausted)`)}`,
   ];
   console.log('');
-  printStack(cardBox(`${sym('▦', '#')} WALLET HEALTH`, walletBody, IN, dim(`${total} keys`)));
+  printStack(cardBox(`${sym('▦', '#')} WALLET HEALTH`, walletBody, fullW, dim(`${total} keys`)));
 
   // Routing: each key flows to an agent, connected by a PIPE arrow.
   let agents = [];
@@ -4944,13 +5018,13 @@ async function renderProxyCards() {
     ? `${green(G.ok)} ${dim('opencode.json proxied · backup saved')}`
     : `${dim(G.ring)} ${dim('opencode.json direct')}`);
   console.log('');
-  printStack(cardBox(`${sym('⛓', '#')} ROUTING PIPELINE`, routeBody, IN));
+  printStack(cardBox(`${sym('⛓', '#')} ROUTING PIPELINE`, routeBody, fullW));
 
   return { pid, port, stats, health, cur };
 }
 
 async function cmdProxyStatus() {
-  screenTitle('proxy status', `${PROXY_HOST}:${proxyListenPort()}`);
+  centeredTitle('proxy status');
   console.log('');
   await renderProxyCards();
   return 0;
@@ -5101,7 +5175,7 @@ async function cmdProxyWatch(args = []) {
 async function proxyScreen() {
   for (;;) {
     const pid = proxyRunning();
-    screenTitle('proxy control', pid ? `${green(G.dot)} running` : `${red(G.ring)} stopped`);
+    centeredTitle('proxy control');
     console.log('');
     const { stats } = await renderProxyCards();
 
