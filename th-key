@@ -122,9 +122,13 @@ const TTY = OUT_TTY;
 const COLOR = TTY && !process.env.NO_COLOR && process.env.TERM !== 'dumb';
 const RICH = COLOR && /256|truecolor|24bit/i.test(`${process.env.TERM || ''} ${process.env.COLORTERM || ''}`);
 const UNI = !process.env.TH_ASCII;
-const COLS = Number(process.env.COLUMNS) || (OUT_TTY && process.stdout.columns) || 78;
-const W = Math.max(40, Math.min(COLS, 78)); // wrap at min(78, terminal width)
-const IN = W - 2; // usable columns inside the margin
+const COLS = Number(process.env.COLUMNS) || (OUT_TTY && process.stdout.columns) || 80;
+// A box must never outgrow the terminal. Leave ~4 columns of margin (Termux can
+// report a width off by one) and cap the box at 76 columns. Below 40 columns we
+// drop the box entirely — a border would eat the text.
+const NARROW = COLS < 40;
+const IN = Math.max(12, Math.min(76, COLS - 4)); // box width, borders included
+const W = IN + 2;                                 // total line width incl. the 2-space margin
 
 // Diagnostics for tty problems. Off by default so normal output stays clean;
 // run `TH_DEBUG=1 t` to see exactly what the process thinks it is attached to.
@@ -256,15 +260,21 @@ function quotaBar(left, width = 20, used = 100 - left) {
 
 /** A rounded panel: title on the left, quiet status on the right. */
 function panel(title, right = '') {
+  console.log('');
+  if (NARROW) {
+    // too tight for a box — print a plain header so the right edge stays intact
+    const t = String(title);
+    console.log(`  ${t.length > W - 2 ? t.slice(0, Math.max(1, W - 3)) + '…' : t}`);
+    return;
+  }
   const inner = IN - 2;
   const content = `  ${title}`;
-  const gap = inner - len(content) - len(right) - 1;
+  const gap = Math.max(0, inner - len(content) - len(right));
   const h = UNI ? '─' : '-';
   const v = UNI ? '│' : '|';
   const [tl, tr, bl, br] = UNI ? ['╭', '╮', '╰', '╯'] : ['+', '+', '+', '+'];
-  console.log('');
   console.log(`  ${tl}${h.repeat(inner)}${tr}`);
-  console.log(`  ${v}${content}${gap > 0 ? ' '.repeat(gap) : ' '}${right}${v}`);
+  console.log(`  ${v}${content}${' '.repeat(gap)}${right}${v}`);
   console.log(`  ${bl}${h.repeat(inner)}${br}`);
 }
 
@@ -3475,9 +3485,15 @@ async function backupScreen() {
   for (;;) {
     panel('Token Harbor · backup & restore');
     console.log('');
-    console.log(`  ${accent('1')}  ${pad('export wallet', 22)} ${dim('save a plaintext backup to Downloads')}`);
-    console.log(`  ${accent('2')}  ${pad('import wallet', 22)} ${dim('load a backup from Downloads')}`);
-    console.log(`  ${accent('q')}  back`);
+    if (NARROW || W < 70) {
+      console.log(`  ${accent('1')}  export`);
+      console.log(`  ${accent('2')}  import`);
+      console.log(`  ${accent('q')}  back`);
+    } else {
+      console.log(`  ${accent('1')}  ${pad('export wallet', 22)} ${dim('save a plaintext backup to Downloads')}`);
+      console.log(`  ${accent('2')}  ${pad('import wallet', 22)} ${dim('load a backup from Downloads')}`);
+      console.log(`  ${accent('q')}  back`);
+    }
     console.log('');
     const line = await readLine(`  ${accent(G.arrow)} `);
     if (line === null) return 0;
@@ -3867,7 +3883,7 @@ async function dispatch(cmd, args, flags) {
 async function main() {
   const argv = process.argv.slice(2);
   if (argv.length === 1 && (argv[0] === '--version' || argv[0] === '-v')) {
-    console.log('1.1.1');
+    console.log('1.1.2');
     return 0;
   }
   // Safety net for automated runs: with TH_TEST set, refuse to operate on the
