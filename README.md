@@ -1,0 +1,110 @@
+# Token Harbor Key Manager
+
+![platform](https://img.shields.io/badge/platform-Termux%20%7C%20Linux%20%7C%20macOS%20%7C%20Windows-blue)
+![runtime](https://img.shields.io/badge/runtime-Node.js%2022%2B-green)
+![license](https://img.shields.io/badge/license-MIT-lightgrey)
+
+Manage multiple Token Harbor keys from a beautiful terminal menu. Switch keys,
+track live quotas, and erase stale keys from every file, log, and the opencode
+database — all from one screen.
+
+---
+
+![menu screenshot](screenshots/menu.png)
+
+*(screenshot placeholder — the real PNG will be added later)*
+
+## Install
+
+### Android (Termux)
+
+```bash
+pkg install nodejs
+curl -fsSL https://raw.githubusercontent.com/7sn-17/tokenharbor-key/main/install.sh | bash
+source ~/.bashrc && t
+```
+
+### Linux / macOS
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/7sn-17/tokenharbor-key/main/install.sh | bash
+source ~/.bashrc && t
+```
+
+Requires Node.js 22+. The installer checks and tells you how to install it if
+missing.
+
+### Windows (PowerShell)
+
+```powershell
+irm https://raw.githubusercontent.com/7sn-17/tokenharbor-key/main/install.ps1 | iex
+```
+
+Then open a new PowerShell window and run `t`.
+Requires Node.js 22+ from <https://nodejs.org>.
+
+### Manual
+
+```bash
+git clone https://github.com/7sn-17/tokenharbor-key.git
+cd tokenharbor-key
+./install.sh
+```
+
+## What it does
+
+- **Multi-key wallet** — store many keys, switch in one step. The old key is
+  erased from every file, log, and the opencode database on switch — nothing
+  left behind.
+- **Live quota per key** — a colored bar, a reset countdown, per key.
+  No caching, no stale numbers.
+- **Doctor** — one command that explains what is broken and how to fix it,
+  line by line.
+- **11 agents supported out of the box** — opencode, Claude Code, Codex CLI,
+  Continue, Aider, OpenClaw, pi, omp, Hermes, Qwen Code, CodeBuddy.
+- **Automatic shutdown** — when you switch keys while opencode is running, it
+  offers to stop it, scrub the database, and restart it.
+
+## Screenshots
+
+| Wallet | Doctor |
+|---|---|
+| ![wallet](screenshots/my-keys.png) | ![doctor](screenshots/doctor.png) |
+| Wallet — switch, add, remove, quotas | Doctor — one pass, one verdict |
+
+*(placeholders — real PNGs to be added)*
+
+## Usage
+
+```bash
+t          # open the menu — that's all you need
+```
+
+Inside the menu you can type a number `1-6`, or any command name (with or
+without the leading `t`). The menu uses the same dispatcher as the shell, so
+every subcommand — current or future — works inside the menu automatically.
+
+Direct subcommands are listed under `t help --all`.
+
+## What it touches
+
+It may write to:
+
+- `~/.bashrc` (PATH line only)
+- `~/.tokenharbor/*` (config, env, wallet, docs)
+- `~/.claude/settings.json`
+- `~/.continue/config.json`
+- `~/.codebuddy/settings.json`
+- the config files of any other linked agent
+
+On switch and purge, it also scrubs stale keys from shell history, opencode
+logs, and `opencode.db` (via `node:sqlite`).
+
+## Requirements
+
+- Node.js 22+ (stdlib only, no npm dependencies)
+- Termux, Linux, macOS, or Windows with Node.js
+
+## License
+
+MIT — see [LICENSE](LICENSE).

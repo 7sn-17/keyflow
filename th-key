@@ -1,0 +1,3454 @@
+#!/usr/bin/env node
+/**
+ * th-key — Token Harbor key manager.
+ *
+ * Swaps the gateway API key everywhere it is written, then erases the old one
+ * from every place it was ever copied: agent configs, CLI state, shell rc,
+ * shell history, agent logs and the opencode SQLite store.
+ *
+ * The menu is the product: run `t` and press a number. Every subcommand below
+ * exists so that scripts (and the menu itself) can call the same code.
+ *
+ * Commands (menu)
+ *   setup [KEY]            one pass: verify → install → link tools → restart
+ *   status [--json]        key health + free-allowance % (one 1-token probe)
+ *   replace                ask for a key, swap it, erase the old one
+ *   connect [id…]          wire the key into every AI tool found
+ *   restart                stop running tools so they reload the config
+ *   purge [flags]          stop opencode, erase stale keys, verify
+ *   doctor                 check every link in the chain at once
+ *
+ * Commands (scripts)
+ *   usage [--json]         just the allowance numbers, machine friendly
+ *   audit [--json]         inventory: every file/db holding a thk_ key
+ *   models [--all] [--json] what the key can use
+ *   agents [--all]         AI tools found / linked
+ *   set <KEY> [flags]      install a new key (verifies, shows a diff first)
+ *   rotate <KEY> [flags]   set + purge + verify, i.e. a full replacement
+ *   check <KEY>            test a key, change nothing
+ *   verify                 rescan, exit 1 if a non-current key survives
+ *   help [--all]           this page / the full list
+ *
+ * Flags
+ *   --dry-run        show what would change, touch nothing
+ *   --yes / -y       no confirmation prompt
+ *   --connect        also run `tokenharbor connect --yes` (rewrites all agents)
+ *   --keep-old       purge leaves the key being replaced in place
+ *   --key <K>        (purge) extra key to erase, repeatable
+ *   --no-history     skip shell history / logs
+ *   --no-sqlite      skip the opencode database
+ *   --no-refill      do not put the current key back after a purge
+ *   --keep-backups   redact secret backups instead of shredding them
+ *   --force          scrub the opencode database even while opencode runs
+ *   --fresh          (setup) always ask for a key, even if one is installed
+ *   --all            (models/agents/help) show the long list
+ *   --json           machine-readable output where supported
+ *
+ * Design rules
+ *   - keys are never printed in full; only a masked form + sha256 prefix
+ *   - every write is atomic (temp file in the same dir, same mode, rename)
+ *   - the current key is never redacted; strict prefixes of any key always are
+ *   - no dependency beyond node >= 22 (node:sqlite)
+ */
+
+'use strict';
+
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const tty = require('node:tty');
+const readline = require('node:readline');
+const crypto = require('node:crypto');
+const { execFileSync } = require('node:child_process');
+
+const HOME = os.homedir();
+const GATEWAY = (process.env.TOKENHARBOR_GATEWAY || 'https://tokenharbor.ai').replace(/\/+$/, '');
+
+// Piping into `head`/`less` closes stdout early; that is not an error.
+for (const stream of [process.stdout, process.stderr]) {
+  stream.on('error', (e) => {
+    if (e && (e.code === 'EPIPE' || e.code === 'ERR_STREAM_DESTROYED')) process.exit(0);
+    throw e;
+  });
+}
+
+const P = {
+  thConfig: path.join(HOME, '.tokenharbor', 'config.json'),
+  thEnv: path.join(HOME, '.tokenharbor', 'env.sh'),
+  keysFile: path.join(HOME, '.tokenharbor', 'keys.json'),
+  thBin: path.join(HOME, '.tokenharbor', 'bin'),
+  opencode: path.join(HOME, '.config', 'opencode', 'opencode.json'),
+  continueCfg: path.join(HOME, '.continue', 'config.json'),
+  claudeCfg: path.join(HOME, '.claude', 'settings.json'),
+  codebuddyCfg: path.join(HOME, '.codebuddy', 'settings.json'),
+  bashrc: path.join(HOME, '.bashrc'),
+  bashHistory: path.join(HOME, '.bash_history'),
+  db: path.join(HOME, '.local', 'share', 'opencode', 'opencode.db'),
+  ocLog: path.join(HOME, '.local', 'share', 'opencode', 'log'),
+  ocShell: path.join(HOME, '.local', 'share', 'opencode', 'shell'),
+  promptHistory: path.join(HOME, '.local', 'state', 'opencode', 'prompt-history.jsonl'),
+  restartLog: path.join(HOME, '.local', 'share', 'opencode', 'restart-th.log'),
+};
+
+// Files that hold a live key and must be rewritten on `set`.
+const CONFIG_FILES = [P.thConfig, P.thEnv, P.opencode, P.continueCfg, P.claudeCfg, P.codebuddyCfg, P.bashrc];
+
+// The one field in each config that must carry the key. `{env:...}` references
+// are left alone: the env var is the real value there.
+const KEY_FIELDS = [
+  [P.thConfig, /("key"\s*:\s*")[^"]*(")/],
+  [P.opencode, /("apiKey"\s*:\s*")(?!\{env:)[^"]*(")/],
+  [P.continueCfg, /("apiKey"\s*:\s*")(?!\{env:)[^"]*(")/],
+  [P.claudeCfg, /("(?:ANTHROPIC_AUTH_TOKEN|ANTHROPIC_API_KEY)"\s*:\s*")[^"]*(")/],
+  // CodeBuddy keeps its provider settings in settings.json, under "env"
+  [P.codebuddyCfg, /("(?:OPENAI_API_KEY|ANTHROPIC_AUTH_TOKEN)"\s*:\s*")[^"]*(")/g],
+];
+
+const KEY_RE = /thk_[a-z]+_[A-Za-z0-9_-]{6,}/g;
+const MIN_KEY_LEN = 20; // shorter fragments are noise, not a key
+
+// ---------------------------------------------------------------- utilities
+
+// One accent, three neutrals, and glyphs that survive without either. Colour
+// only repeats what the glyph already says, so nothing is lost in a pipe or on
+// a monochrome terminal. Everything sits on the same 2-space grid.
+
+// Termux (and any tty) can report an odd value for a single flag, so ask both
+// ways. Touching `process.stdin` at all is what puts fd 0 into non-blocking mode
+// — which is why input must go through readline and never `fs.readSync`.
+const IN_TTY = process.stdin.isTTY === true || tty.isatty(0);
+const OUT_TTY = process.stdout.isTTY === true || tty.isatty(1);
+const TTY = OUT_TTY;
+const COLOR = TTY && !process.env.NO_COLOR && process.env.TERM !== 'dumb';
+const RICH = COLOR && /256|truecolor|24bit/i.test(`${process.env.TERM || ''} ${process.env.COLORTERM || ''}`);
+const UNI = !process.env.TH_ASCII;
+const COLS = Number(process.env.COLUMNS) || (OUT_TTY && process.stdout.columns) || 78;
+const W = Math.max(40, Math.min(COLS, 78)); // wrap at min(78, terminal width)
+const IN = W - 2; // usable columns inside the margin
+
+// Diagnostics for tty problems. Off by default so normal output stays clean;
+// run `TH_DEBUG=1 t` to see exactly what the process thinks it is attached to.
+if (process.env.TH_DEBUG) {
+  process.stderr.write(
+    `th-key: stdin.isTTY=${process.stdin.isTTY} stdout.isTTY=${process.stdout.isTTY}` +
+      ` tty.isatty(0)=${tty.isatty(0)} tty.isatty(1)=${tty.isatty(1)}` +
+      ` IN_TTY=${IN_TTY} OUT_TTY=${OUT_TTY} TERM=${process.env.TERM || ''}\n`
+  );
+}
+
+const sgr = (n) => (s) => (COLOR ? `\x1b[${n}m${s}\x1b[0m` : String(s));
+const tone = (rich, plain) => sgr(RICH ? `38;5;${rich}` : plain);
+
+const bold = sgr('1');
+const dim = sgr('2');
+const accent = tone(75, '36');
+const green = tone(114, '32');
+const red = tone(203, '31');
+const yellow = tone(179, '33');
+const blue = accent;
+
+const G = {
+  ok: UNI ? '✓' : '+',
+  no: UNI ? '✗' : 'x',
+  dot: UNI ? '●' : '*',
+  ring: UNI ? '○' : 'o',
+  idle: UNI ? '·' : '-',
+  arrow: UNI ? '❯' : '>',
+  to: UNI ? '→' : '->',
+  back: UNI ? '←' : '<-',
+  bar: UNI ? '█' : '#',
+  empty: UNI ? '░' : '.',
+  vbar: UNI ? '│' : '|',
+};
+
+// The little numbered arrows that carry the progressive flows.
+// Step markers are plain bracketed numbers: the circled set (U+2460…) renders
+// small, misaligned, or as tofu boxes on Termux.
+const STEP_BEND = UNI ? '╰─▶' : '+-->';
+const STEP_DROP = 5; // '│' + four spaces → the column of the step's title
+let STEP = { n: 0, indent: 2 };
+
+const ANSI = /\x1b\[[0-9;]*m/g;
+const len = (s) => String(s).replace(ANSI, '').length;
+
+/** Pad to a visible width, ignoring colour codes. */
+function pad(s, n) {
+  s = String(s);
+  const d = n - len(s);
+  return d > 0 ? s + ' '.repeat(d) : s;
+}
+
+/** Left margin + title on the left, quiet context on the right, then a rule. */
+function head(title, right = '') {
+  const left = bold('Token Harbor') + dim(' · ') + String(title);
+  const gap = IN - len(left) - len(right) - 2;
+  console.log('');
+  if (gap > 0) console.log('  ' + left + ' '.repeat(gap) + dim(right));
+  else console.log('  ' + left);
+  console.log('  ' + dim((UNI ? '─' : '-').repeat(IN)));
+}
+
+/** A label/value row on the shared grid. */
+function field(label, value) {
+  console.log(`  ${dim(pad(label, 12))}${value}`);
+}
+
+/** Allowance as a quantity you can read at a glance, not a number you decode. */
+function bar(pct) {
+  const width = Math.max(10, Math.min(30, IN - 26));
+  const left = Math.max(0, Math.min(100, pct));
+  const on = Math.round((left / 100) * width);
+  const fill = left >= 50 ? green : left >= 20 ? yellow : red;
+  return fill(G.bar.repeat(on)) + dim(G.empty.repeat(width - on));
+}
+
+/** `2026-12-15T08:23:38Z` → `2026-12-15 08:23 UTC` */
+function stamp(iso) {
+  if (!iso) return '';
+  const m = String(iso).match(/^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})/);
+  return m ? `${m[1]} ${m[2]} UTC` : String(iso);
+}
+
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const orange = tone(208, '33');
+
+/** `2026-12-08T10:42:33.123Z` → `2026-12-08T10:42Z`, the wallet's timestamp shape. */
+function isoMin(ts = Date.now()) {
+  return `${new Date(ts).toISOString().slice(0, 16)}Z`;
+}
+
+/** `2026-12-15T22:50Z` → `Dec 15` */
+function fmtDate(iso) {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso || '—');
+  return `${MONTHS[d.getUTCMonth()]} ${d.getUTCDate()}`;
+}
+
+function daysUntil(iso) {
+  const t = Date.parse(iso);
+  if (!Number.isFinite(t)) return null;
+  return Math.max(0, Math.ceil((t - Date.now()) / 86_400_000));
+}
+
+/** `thk_live_lds…ktFE` → `thk_live_…ktFE`: what identifies a key in the wallet. */
+function shortMask(k) {
+  if (!k) return dim('<none>');
+  if (k.length <= 18) return `${k.slice(0, 9)}…`;
+  const head = `${k.split('_').slice(0, 2).join('_')}_`;
+  return `${head}…${k.slice(-4)}`;
+}
+
+/** Colour for a quota, from what is left and what has been used. */
+function quotaTone(left, used) {
+  if (!(left > 0)) return (s) => dim(red(s));
+  if (Number.isFinite(used) && used >= 95) return orange;
+  if (left > 50) return green;
+  if (left >= 20) return yellow;
+  return red;
+}
+
+function quotaBar(left, width = 20, used = 100 - left) {
+  const pct = Math.max(0, Math.min(100, Number.isFinite(left) ? left : 0));
+  const on = Math.round((pct / 100) * width);
+  const paint = quotaTone(pct, Number.isFinite(used) ? used : null);
+  return paint(G.bar.repeat(on)) + dim(G.empty.repeat(width - on));
+}
+
+/** A rounded panel: title on the left, quiet status on the right. */
+function panel(title, right = '') {
+  const inner = IN - 2;
+  const content = `  ${title}`;
+  const gap = inner - len(content) - len(right) - 1;
+  const h = UNI ? '─' : '-';
+  const v = UNI ? '│' : '|';
+  const [tl, tr, bl, br] = UNI ? ['╭', '╮', '╰', '╯'] : ['+', '+', '+', '+'];
+  console.log('');
+  console.log(`  ${tl}${h.repeat(inner)}${tr}`);
+  console.log(`  ${v}${content}${gap > 0 ? ' '.repeat(gap) : ' '}${right}${v}`);
+  console.log(`  ${bl}${h.repeat(inner)}${br}`);
+}
+
+function rule() {
+  console.log(`  ${dim((UNI ? '─' : '-').repeat(IN))}`);
+}
+
+// Progressive disclosure: only the step you are on, never the ones ahead. Each
+// step is a little tree, and the bend of the previous one flows straight into
+// the next marker on the same line.
+function stepMark(n) {
+  return `[${n}]`;
+}
+
+/** Word-wrap a line at `room` visible columns (colour codes are ignored). */
+function wrapAnsi(text, room) {
+  const lines = [];
+  let line = '';
+  for (const word of String(text).split(' ')) {
+    const next = line ? `${line} ${word}` : word;
+    if (line && len(next) > room) {
+      lines.push(line.replace(/\s+$/, ''));
+      line = word;
+    } else {
+      line = next;
+    }
+  }
+  if (line) lines.push(line.replace(/\s+$/, ''));
+  return lines;
+}
+
+/** Start a step. Step 1 opens a fresh tree; later steps are bent into place. */
+function stepHead(n, title) {
+  const prev = STEP.indent;
+  const start = n === 1 ? 2 : prev + len(STEP_BEND) + 1;
+  const room = Math.max(12, IN - (start + STEP_DROP));
+  const lines = wrapAnsi(txt(title), room);
+  const lead = n === 1 ? `  ${accent(stepMark(n))}  ` : `${' '.repeat(prev)}${dim(STEP_BEND)} ${accent(stepMark(n))}  `;
+  if (n === 1) console.log('');
+  console.log(`${lead}${bold(lines[0])}`);
+  for (const extra of lines.slice(1)) console.log(`${' '.repeat(start + STEP_DROP)}${bold(extra)}`);
+  STEP = { n, indent: start };
+}
+
+/** One line inside the current step, aligned with that step's title. */
+function stepLine(text = '') {
+  const spine = ' '.repeat(STEP.indent);
+  if (text === '') {
+    console.log(`${spine}${dim(G.vbar)}`);
+    return;
+  }
+  const pad = `${spine}${dim(G.vbar)}${' '.repeat(STEP_DROP - 1)}`;
+  const room = Math.max(12, IN - (STEP.indent + STEP_DROP));
+  for (const line of wrapAnsi(txt(text), room)) console.log(`${pad}${line}`);
+}
+
+function stepGap() {
+  stepLine();
+}
+
+function stepPrompt(text) {
+  return `${' '.repeat(STEP.indent)}${dim(G.vbar)}${' '.repeat(STEP_DROP - 1)}${txt(text)} ${accent(G.arrow)} `;
+}
+
+/** Greedy word wrap, ANSI-aware, for the narrow end of the terminal range. */
+function wrapText(text, width) {
+  const lines = [];
+  let line = '';
+  for (const word of String(text).split(' ')) {
+    const next = line ? `${line} ${word}` : word;
+    if (line && len(next) > width) {
+      lines.push(line);
+      line = word;
+    } else {
+      line = next;
+    }
+  }
+  if (line) lines.push(line);
+  return lines;
+}
+
+/**
+ * Every flow ends the same way: a boxed title, one summary line, optional body,
+ * then the next step and a command or two. Plain text (no box, no rules) when
+ * the output is not a terminal.
+ */
+function doneScreen({ title, summary, ok = true, body = [], next = '', hints = [] }) {
+  if (OUT_TTY) {
+    panel(`Token Harbor · ${title}`);
+  } else {
+    console.log('');
+    console.log(`  Token Harbor · ${title}`);
+  }
+  console.log('');
+  console.log(`    ${ok ? green(G.ok) : red(G.no)} ${summary}`);
+  for (const line of body) console.log(line === '' ? '' : `     ${line}`);
+  if (OUT_TTY && (next || hints.length)) {
+    console.log('');
+    console.log(`    ${dim((UNI ? '─' : '-').repeat(IN - 4))}`);
+  }
+  if (next) {
+    console.log('');
+    for (const line of wrapText(next, IN - 5)) console.log(`     ${line}`);
+  }
+  if (hints.length) {
+    console.log('');
+    for (const [cmd, desc] of hints) {
+      const lead = `     ${pad(accent(cmd), 12)} `;
+      if (len(lead) + len(desc) <= IN) {
+        console.log(`${lead}${dim(desc)}`);
+      } else {
+        console.log(`     ${accent(cmd)}`);
+        for (const line of wrapText(desc, IN - 7)) console.log(`       ${dim(line)}`);
+      }
+    }
+  }
+}
+
+/** Join names into rows that fit: wrapped by width, or rows of 5 when many. */
+function wrapNames(names, indent = 5) {
+  const sep = ' · ';
+  const avail = Math.max(12, IN - indent);
+  if (names.length > 12) {
+    const w = Math.max(...names.map((n) => len(n)));
+    const rows = [];
+    for (let i = 0; i < names.length; i += 5) {
+      const chunk = names.slice(i, i + 5);
+      rows.push(chunk.map((n, k) => (k === chunk.length - 1 ? n : pad(n, w))).join(sep));
+    }
+    return rows;
+  }
+  const rows = [];
+  let line = '';
+  for (const n of names) {
+    const nextLine = line ? `${line}${sep}${n}` : n;
+    if (line && len(nextLine) > avail) {
+      rows.push(line);
+      line = n;
+    } else {
+      line = nextLine;
+    }
+  }
+  if (line) rows.push(line);
+  return rows;
+}
+
+/** A quiet section label — used to group rows without adding a box. */
+function group(label) {
+  console.log('');
+  console.log('  ' + dim(label.toUpperCase()));
+}
+
+class UserError extends Error {}
+
+function die(msg, code = 1) {
+  console.error(red('error: ') + msg);
+  process.exit(code);
+}
+
+function ok(msg) { console.log('  ' + green(G.ok) + ' ' + msg); }
+function warn(msg) { console.log('  ' + yellow('!') + ' ' + msg); }
+function info(msg) { console.log('  ' + dim(G.idle) + ' ' + msg); }
+function fail(msg) { console.log('  ' + red(G.no) + ' ' + msg); }
+
+function mask(k) {
+  if (!k) return dim('<none>');
+  if (k.length <= 18) return k.slice(0, 10) + '…';
+  return `${k.slice(0, 12)}…${k.slice(-4)}`;
+}
+
+function fp(k) {
+  return crypto.createHash('sha256').update(k).digest('hex').slice(0, 10);
+}
+
+function tag(k) {
+  return `${mask(k)} ${dim('#' + fp(k))}`;
+}
+
+/** ASCII-safe rendering of display text (arrows, dashes, ellipsis). */
+const txt = (s) =>
+  UNI ? String(s) : String(s).replace(/→/g, '->').replace(/·/g, '-').replace(/[—–]/g, '-').replace(/…/g, '...');
+
+/** Mask every key-looking token in a line, so a diff can never print one. */
+function maskKeys(text) {
+  return String(text).replace(KEY_RE, (m) => mask(m));
+}
+
+/**
+ * A quiet pointer to the next action, never forced on anyone: the menu path
+ * first, the script equivalent underneath in dim.
+ */
+function next(primary, advanced = '') {
+  console.log(`    ${dim(G.to)} ${primary}`);
+  if (advanced) console.log(`      ${dim(`advanced: ${advanced}`)}`);
+}
+
+/** Block the main thread without busy-spinning (Node allows this). */
+function nap(ms) {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      /* fallback: last resort sleep */
+    }
+  }
+}
+
+/**
+ * Line-level diff for the write preview. Only changed lines are interesting, so
+ * common prefix/suffix is trimmed first and an LCS runs on the small middle.
+ */
+function diffLines(before, after) {
+  const A = before.split('\n');
+  const B = after.split('\n');
+  let s = 0;
+  while (s < A.length && s < B.length && A[s] === B[s]) s++;
+  let e = 0;
+  while (e < A.length - s && e < B.length - s && A[A.length - 1 - e] === B[B.length - 1 - e]) e++;
+  const a = A.slice(s, A.length - e);
+  const b = B.slice(s, B.length - e);
+  const out = [];
+  if (!a.length && !b.length) return out;
+  if (a.length * b.length > 250_000) {
+    return [...a.map((x) => ({ t: '-', s: x })), ...b.map((x) => ({ t: '+', s: x }))];
+  }
+  const n = a.length;
+  const m = b.length;
+  const dp = Array.from({ length: n + 1 }, () => new Int32Array(m + 1));
+  for (let i = n - 1; i >= 0; i--) {
+    for (let j = m - 1; j >= 0; j--) {
+      dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+    }
+  }
+  let i = 0;
+  let j = 0;
+  while (i < n && j < m) {
+    if (a[i] === b[j]) {
+      out.push({ t: ' ', s: a[i] });
+      i++;
+      j++;
+    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+      out.push({ t: '-', s: a[i++] });
+    } else {
+      out.push({ t: '+', s: b[j++] });
+    }
+  }
+  while (i < n) out.push({ t: '-', s: a[i++] });
+  while (j < m) out.push({ t: '+', s: b[j++] });
+  return out;
+}
+
+function readJson(file, fallback = undefined) {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (e) {
+    if (fallback !== undefined) return fallback;
+    die(`cannot parse ${file}: ${e.message}`);
+  }
+}
+
+function currentKey() {
+  try {
+    const j = JSON.parse(fs.readFileSync(P.thConfig, 'utf8'));
+    return typeof j.key === 'string' && j.key.startsWith('thk_') ? j.key : null;
+  } catch {
+    return null;
+  }
+}
+
+function existingKeysIn(file) {
+  let buf;
+  try {
+    buf = fs.readFileSync(file, 'latin1');
+  } catch {
+    return [];
+  }
+  return [...new Set(buf.match(KEY_RE) || [])];
+}
+
+/** Atomic rewrite preserving mode + ownership. */
+function writeAtomic(file, transform, dryRun) {
+  const before = fs.readFileSync(file, 'latin1');
+  const after = transform(before);
+  if (after === before) return false;
+  if (dryRun) return true;
+  const st = fs.statSync(file);
+  const tmp = path.join(path.dirname(file), `.${path.basename(file)}.th-key.${process.pid}`);
+  fs.writeFileSync(tmp, after, { encoding: 'latin1', mode: st.mode });
+  fs.chmodSync(tmp, st.mode);
+  fs.renameSync(tmp, file);
+  return true;
+}
+
+/**
+ * Replace every key occurrence in `text`, except the ones in `keep`.
+ * Strict prefixes of a known key are always redacted (a truncated key is
+ * still a leak, and it can never be a working credential).
+ */
+function scrubText(text, known, keep) {
+  const keepSet = new Set(keep);
+  return text.replace(KEY_RE, (m) => {
+    if (keepSet.has(m)) return m;
+    const isKnown = known.some((k) => k === m);
+    const isPrefix = known.some((k) => k !== m && k.startsWith(m));
+    if (!isKnown && !isPrefix) return m;
+    return `[redacted-key:${fp(m)}]`;
+  });
+}
+
+function shred(file) {
+  try {
+    const st = fs.statSync(file);
+    if (!st.isFile()) return false;
+    const fd = fs.openSync(file, 'r+');
+    fs.writeSync(fd, Buffer.alloc(st.size), 0, st.size, 0);
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fs.unlinkSync(file);
+    return true;
+  } catch (e) {
+    warn(`could not shred ${file}: ${e.message}`);
+    return false;
+  }
+}
+
+function walk(dir, out = []) {
+  let entries;
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+  for (const e of entries) {
+    const p = path.join(dir, e.name);
+    if (e.isDirectory()) walk(p, out);
+    else if (e.isFile()) out.push(p);
+  }
+  return out;
+}
+
+function backupsOf(file) {
+  const dir = path.dirname(file);
+  const base = path.basename(file);
+  let names = [];
+  try {
+    names = fs.readdirSync(dir);
+  } catch {
+    return [];
+  }
+  return names
+    .filter((n) => n.startsWith(base + '.th-backup') || /\.bak\.\d+$/.test(n) && n.startsWith(base + '.bak.'))
+    .map((n) => path.join(dir, n));
+}
+
+// ------------------------------------------------------------- key inventory
+
+function targetFiles({ history = true, backups = true } = {}) {
+  const set = new Set();
+  for (const f of CONFIG_FILES) {
+    if (fs.existsSync(f)) set.add(f);
+    if (backups) for (const b of backupsOf(f)) set.add(b);
+  }
+  // the tokenharbor CLI and its own copies
+  for (const b of [P.thConfig + '.bak', P.thEnv + '.bak']) {
+    if (backups && fs.existsSync(b)) set.add(b);
+  }
+  if (backups && fs.existsSync(P.thBin)) {
+    for (const f of walk(P.thBin)) set.add(f);
+  }
+  if (history) {
+    for (const f of [P.bashHistory, P.promptHistory, P.restartLog]) if (fs.existsSync(f)) set.add(f);
+    if (fs.existsSync(P.ocLog)) for (const f of walk(P.ocLog)) set.add(f);
+    if (fs.existsSync(P.ocShell)) for (const f of walk(P.ocShell)) set.add(f);
+  }
+  return [...set];
+}
+
+function sqliteTextColumns(db) {
+  const tables = db
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+    .all()
+    .map((r) => r.name);
+  const out = [];
+  for (const t of tables) {
+    let cols;
+    try {
+      cols = db.prepare(`PRAGMA table_info(${JSON.stringify(t)})`).all();
+    } catch {
+      continue;
+    }
+    const text = cols
+      .filter((col) => /TEXT|BLOB|ANY|CLOB/i.test(col.type || '') || col.type === '')
+      .map((col) => col.name);
+    if (text.length) out.push({ table: t, columns: text });
+  }
+  return out;
+}
+
+/** Locations and counts of keys inside the opencode database. */
+function dbInventory() {
+  if (!fs.existsSync(P.db)) return null;
+  const { DatabaseSync } = require('node:sqlite');
+  const db = new DatabaseSync(P.db, { readOnly: true });
+  const found = new Map();
+  try {
+    for (const { table, columns } of sqliteTextColumns(db)) {
+      for (const col of columns) {
+        let rows;
+        try {
+          rows = db
+            .prepare(`SELECT ${JSON.stringify(col)} AS v FROM ${JSON.stringify(table)} WHERE ${JSON.stringify(col)} LIKE '%thk_%'`)
+            .all();
+        } catch {
+          continue;
+        }
+        for (const r of rows) {
+          if (typeof r.v !== 'string') continue;
+          for (const k of r.v.match(KEY_RE) || []) found.set(k, (found.get(k) || 0) + 1);
+        }
+      }
+    }
+  } finally {
+    db.close();
+  }
+  return found;
+}
+
+function buildInventory({ history = true, sqlite = true } = {}) {
+  const files = [];
+  for (const f of targetFiles({ history })) {
+    const keys = existingKeysIn(f).filter((k) => k.length >= MIN_KEY_LEN);
+    if (keys.length) files.push({ file: f, keys });
+  }
+  const db = sqlite ? dbInventory() : null;
+  return { files, db };
+}
+
+// -------------------------------------------------------------------- gateway
+
+async function gatewayProbe(key, model = 'deepseek-v4.1-flash:free', timeoutMs = 30_000) {
+  const started = Date.now();
+  const res = await fetch(`${GATEWAY}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      model,
+      messages: [{ role: 'user', content: 'x' }],
+      max_tokens: 1,
+    }),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!res.ok) {
+    let code = '';
+    try {
+      const b = await res.json();
+      code = b?.error?.code || b?.error?.type || '';
+    } catch {}
+    return { ok: false, status: res.status, code, ms: Date.now() - started };
+  }
+  const h = res.headers;
+  const body = await res.json().catch(() => null);
+  return {
+    ok: true,
+    ms: Date.now() - started,
+    answer: body?.choices?.[0]?.message?.content ?? null,
+    plan: h.get('x-th-plan'),
+    usedPct: h.get('x-th-free-used-pct'),
+    resets: h.get('x-th-free-resets'),
+    route: h.get('x-th-route-decision'),
+  };
+}
+
+async function verifyKey(key) {
+  try {
+    const res = await fetch(`${GATEWAY}/v1/models`, {
+      headers: { Authorization: `Bearer ${key}` },
+      signal: AbortSignal.timeout(20_000),
+    });
+    if (!res.ok) {
+      let code = '';
+      try {
+        const b = await res.json();
+        code = b?.error?.code || b?.error?.type || '';
+      } catch {}
+      return { ok: false, status: res.status, code };
+    }
+    const body = await res.json();
+    const ids = Array.isArray(body?.data) ? body.data.map((m) => m.id).filter(Boolean) : [];
+    return { ok: true, count: ids.length, ids };
+  } catch (e) {
+    return { ok: false, status: 0, code: e?.name === 'TimeoutError' ? 'timeout' : 'network' };
+  }
+}
+
+/**
+ * Full pre-flight for a candidate key. Nothing is written.
+ * The key is only usable if it authenticates, exposes at least one `:free`
+ * route, and actually returns a completion — a key can pass /v1/models and
+ * still fail on the route you care about.
+ */
+async function preflight(key, opts = {}) {
+  const steps = [];
+  const add = (okFlag, label, detail, soft = false) => steps.push({ ok: okFlag, label, detail: detail || '', soft });
+
+  // 1. does the gateway accept it at all?
+  const v = await verifyKey(key);
+  if (!v.ok) {
+    add(false, 'accepted by gateway', v.code || `http ${v.status}`);
+    return { ok: false, steps, fatal: true };
+  }
+  add(true, 'accepted by gateway', `${v.count} models`);
+
+  // 2. is the free tier open to this key?
+  const free = v.ids.filter((id) => id.endsWith(':free'));
+  const wanted = opts.model || 'deepseek-v4.1-flash:free';
+  const chosen = free.includes(wanted) ? wanted : free[0];
+  if (!free.length) {
+    add(false, 'free route available', 'this key exposes no :free model');
+    return { ok: false, steps, fatal: true, ids: v.ids };
+  }
+  add(true, 'free route available', `${chosen}${free.length > 1 ? dim(` +${free.length - 1} more`) : ''}`);
+
+  // 3. does it actually complete?
+  const p = await gatewayProbe(key, chosen);
+  if (!p.ok) {
+    add(false, 'completion works', p.code || `http ${p.status}`);
+    return { ok: false, steps, fatal: true, ids: v.ids };
+  }
+  add(true, 'completion works', `${p.answer !== null ? 'reply in ' : ''}${p.ms} ms`);
+
+  // 4. what plan does it land on?
+  const used = Number(p.usedPct);
+  const left = Number.isFinite(used) ? `${Math.max(0, 100 - used)}% left` : 'allowance unknown';
+  add(true, 'plan', `${p.plan || '?'} · ${left}${p.resets ? ` · resets ${p.resets.slice(0, 10)}` : ''}`);
+
+  // 5. is it already the installed key? informational, never blocking
+  const installed = currentKey();
+  add(key !== installed, 'not already installed', key === installed ? 'same key as now' : '', true);
+
+  return { ok: steps.every((s) => s.ok || s.soft), steps, model: chosen, probe: p, ids: v.ids };
+}
+
+function printSteps(steps) {
+  const w = Math.max(18, ...steps.map((s) => s.label.length));
+  for (const s of steps) {
+    const mark = s.ok ? green(G.ok) : s.soft ? yellow(G.idle) : red(G.no);
+    const detail = s.detail ? `  ${dim(s.detail)}` : '';
+    console.log(`  ${mark}  ${pad(s.label, w)}${detail}`);
+  }
+}
+
+// ------------------------------------------------------------------- commands
+
+async function cmdCheck(key) {
+  if (!/^thk_[a-z]+_[A-Za-z0-9_-]{20,}$/.test(key)) throw new UserError('that does not look like a Token Harbor key (thk_live_…)');
+  head('test key', mask(key));
+  console.log('');
+  const pre = await preflight(key);
+  printSteps(pre.steps);
+  console.log('');
+  if (pre.ok) {
+    ok('this key works — safe to install');
+    return 0;
+  }
+  fail('this key does not work — do not install it');
+  return 1;
+}
+
+async function cmdStatus(flags = {}) {
+  const key = currentKey();
+  if (!key) throw new UserError(`no key in ${P.thConfig}`);
+  if (flags.json) return statusJson(key);
+  head('status', `#${fp(key)}`);
+  field('key', mask(key));
+  field('gateway', dim(GATEWAY.replace(/^https?:\/\//, '')));
+
+  const v = await verifyKey(key);
+  if (!v.ok) {
+    console.log('');
+    fail(`rejected by the gateway (${v.code || v.status})`);
+    next('open t and pick 3 (Replace key)', 't set <KEY>');
+    return;
+  }
+  const free = v.ids.filter((id) => id.endsWith(':free'));
+  field('models', `${v.count}  ${dim(`· ${free.length} free`)}`);
+
+  const p = await gatewayProbe(key);
+  if (!p.ok) {
+    console.log('');
+    warn(`allowance unavailable (${p.code || p.status})`);
+    return;
+  }
+  const used = Number(p.usedPct);
+  const left = Number.isFinite(used) ? Math.max(0, 100 - used) : null;
+
+  group('allowance');
+  if (left === null) {
+    console.log(`  ${dim('not reported by the gateway')}`);
+  } else {
+    console.log(`  ${bar(left)}  ${bold(`${left}%`)} ${dim('left')}`);
+    console.log(`  ${dim(`${used}% used on the ${p.plan || 'unknown'} plan${p.resets ? ` · resets ${stamp(p.resets)}` : ''}`)}`);
+  }
+
+  group('free routes');
+  if (!free.length) console.log(`  ${dim('none — this key needs a balance')}`);
+  for (const id of free.slice(0, 6)) console.log(`  ${dim(G.idle)} ${id}`);
+  if (free.length > 6) console.log(`  ${dim(`· ${free.length - 6} more — t models`)}`);
+
+  console.log('');
+  ok('key works end to end');
+}
+
+/** Machine-readable status. Always hits the network — nothing is cached. */
+async function statusJson(key) {
+  const v = await verifyKey(key);
+  const p = v.ok ? await gatewayProbe(key) : { ok: false };
+  const free = v.ok ? v.ids.filter((id) => id.endsWith(':free')) : [];
+  const used = Number(p.usedPct);
+  console.log(
+    JSON.stringify(
+      {
+        key: { masked: mask(key), fp: fp(key) },
+        gateway: GATEWAY,
+        ok: v.ok && p.ok,
+        models: v.count ?? null,
+        free,
+        plan: p.plan ?? null,
+        used_pct: Number.isFinite(used) ? used : null,
+        left_pct: Number.isFinite(used) ? Math.max(0, 100 - used) : null,
+        resets: p.resets ?? null,
+      },
+      null,
+      2
+    )
+  );
+}
+
+async function cmdUsage(json) {
+  const key = currentKey();
+  if (!key) throw new UserError('no key configured');
+  const p = await gatewayProbe(key);
+  if (!p.ok) throw new UserError(`probe failed: ${p.code || p.status}`);
+  const used = Number(p.usedPct);
+  const data = { used_pct: used, left_pct: Math.max(0, 100 - used), plan: p.plan, resets: p.resets };
+  if (json) console.log(JSON.stringify(data, null, 2));
+  else console.log(`${data.left_pct}% left  ${dim(`(${data.used_pct}% used, ${data.plan}, resets ${data.resets})`)}`);
+}
+
+function cmdAudit(json) {
+  const cur = currentKey();
+  const inv = buildInventory();
+  if (json) {
+    console.log(
+      JSON.stringify(
+        {
+          current: cur ? { masked: mask(cur), fp: fp(cur) } : null,
+          files: inv.files.map((f) => ({ file: f.file, keys: f.keys.map((k) => ({ masked: mask(k), fp: fp(k), len: k.length, current: k === cur })) })),
+          database: inv.db ? [...inv.db.entries()].map(([k, n]) => ({ masked: mask(k), fp: fp(k), len: k.length, occurrences: n, current: k === cur })) : null,
+        },
+        null,
+        2
+      )
+    );
+    return;
+  }
+  head('key locations', cur ? `#${fp(cur)}` : 'no key');
+  field('current', cur ? mask(cur) : red('none'));
+  field('files', `${inv.files.length} holding a key`);
+  console.log('');
+  for (const f of inv.files) {
+    console.log(`  ${f.file.replace(HOME, '~')}`);
+    for (const k of f.keys) {
+      console.log(`    ${k === cur ? green(G.dot) : red(G.dot)} ${mask(k)}  ${dim(`#${fp(k)}`)}`);
+    }
+  }
+  if (inv.db) {
+    group('database');
+    console.log(`  ${dim(P.db.replace(HOME, '~'))}`);
+    for (const [k, n] of inv.db) {
+      console.log(`  ${k === cur ? green(G.dot) : red(G.dot)} ${mask(k)}  ${dim(`×${n}`)}`);
+    }
+  }
+  const stale = countStale(inv, cur);
+  console.log('');
+  if (stale) {
+    fail(`${stale} stale location(s) remain`);
+    next('open t and pick 5 (Clean up)', 't purge --yes');
+  } else ok('nothing stale on disk');
+}
+
+// --------------------------------------------------------------------- wallet
+//
+// keys.json holds every key you own. The active key is mirrored into the live
+// configs; inactive keys live here and nowhere else. A key that is registered
+// is intentional, so purge/verify leave it alone.
+
+function fragOf(key) {
+  return String(key).slice(-4);
+}
+
+function walletEntry(raw) {
+  return {
+    id: typeof raw.id === 'string' && raw.id ? raw.id : fragOf(raw.key),
+    label: typeof raw.label === 'string' && raw.label.trim() ? raw.label.trim() : null,
+    key: raw.key,
+    last_used_pct: Number.isFinite(raw.last_used_pct) ? raw.last_used_pct : null,
+    last_reset: typeof raw.last_reset === 'string' ? raw.last_reset : null,
+    last_checked: typeof raw.last_checked === 'string' ? raw.last_checked : null,
+  };
+}
+
+function readWallet() {
+  try {
+    const j = JSON.parse(fs.readFileSync(P.keysFile, 'utf8'));
+    if (!Array.isArray(j)) return [];
+    return j.filter((e) => e && typeof e.key === 'string' && e.key.startsWith('thk_')).map(walletEntry);
+  } catch {
+    return [];
+  }
+}
+
+function writeWallet(entries) {
+  const body = `${JSON.stringify(entries.map(walletEntry), null, 2)}\n`;
+  const tmp = path.join(path.dirname(P.keysFile), `.keys.json.th-${process.pid}`);
+  fs.writeFileSync(tmp, body, { encoding: 'utf8', mode: 0o600 });
+  fs.chmodSync(tmp, 0o600);
+  fs.renameSync(tmp, P.keysFile);
+}
+
+/** A short fragment that is unique within the wallet (`ktFE`). */
+function uniqueWalletId(key, entries) {
+  const tail = fragOf(key);
+  const taken = (id) => entries.some((e) => e.key !== key && e.id === id);
+  if (!taken(tail)) return tail;
+  for (let n = 5; n <= Math.min(key.length, 12); n++) {
+    const cand = key.slice(-n);
+    if (!taken(cand)) return cand;
+  }
+  return tail;
+}
+
+function walletUpsert(key, fields = {}) {
+  const entries = readWallet();
+  const i = entries.findIndex((e) => e.key === key);
+  if (i >= 0) {
+    const next = { ...entries[i], ...fields };
+    if (JSON.stringify(next) === JSON.stringify(entries[i])) return entries;
+    entries[i] = next;
+  } else {
+    entries.push(walletEntry({ key, id: uniqueWalletId(key, entries), ...fields }));
+  }
+  writeWallet(entries);
+  return entries;
+}
+
+function walletDrop(key) {
+  const entries = readWallet();
+  const next = entries.filter((e) => e.key !== key);
+  if (next.length !== entries.length) writeWallet(next);
+  return next;
+}
+
+/** The active key is always in the wallet; register it the first time it isn't. */
+function ensureActiveInWallet() {
+  const cur = currentKey();
+  const entries = readWallet();
+  if (!cur || entries.some((e) => e.key === cur)) return entries;
+  return walletUpsert(cur);
+}
+
+function walletKeys() {
+  return readWallet().map((e) => e.key);
+}
+
+/** Keys that are allowed to exist on disk: the active one and the whole wallet. */
+function expectedKeys(cur = currentKey()) {
+  const set = new Set(walletKeys());
+  if (cur) set.add(cur);
+  return set;
+}
+
+/** Record what a quota check saw, in one write. */
+function walletRecordQuotas(map) {
+  const entries = readWallet();
+  let dirty = false;
+  for (const e of entries) {
+    const q = map.get(e.key);
+    if (!q || !q.ok) continue;
+    e.last_used_pct = q.used;
+    e.last_reset = q.resets;
+    e.last_checked = isoMin();
+    dirty = true;
+  }
+  if (dirty) writeWallet(entries);
+}
+
+function countStale(inv, cur) {
+  const expected = expectedKeys(cur);
+  let n = 0;
+  for (const f of inv.files) n += f.keys.filter((k) => !expected.has(k) && k.length >= MIN_KEY_LEN).length;
+  // a fragment shorter than a real key is noise, not a credential — same rule
+  // as `verify`, so the two never disagree about whether there is a problem
+  if (inv.db) for (const k of inv.db.keys()) if (!expected.has(k) && k.length >= MIN_KEY_LEN) n++;
+  return n;
+}
+
+/**
+ * One readline interface for the whole run, created on first use and never
+ * closed between reads. It reads the tty through libuv, so it waits for input
+ * properly — unlike `fs.readSync(0, …)`, which comes back `0`/`EAGAIN` on a
+ * non-blocking tty before anything is typed (that looked like EOF, and closed
+ * the menu the moment it opened).
+ */
+let INPUT = null;
+
+function input() {
+  if (INPUT) return INPUT;
+  const state = { lines: [], waiting: [], closed: false, rl: null };
+  INPUT = state;
+  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  state.rl = rl;
+  rl.on('line', (line) => {
+    const waiter = state.waiting.shift();
+    if (waiter) waiter(line);
+    else state.lines.push(line);
+  });
+  rl.on('close', () => {
+    // Ctrl-D (or stdin really ended): hand pending readers EOF and keep it.
+    state.closed = true;
+    while (state.waiting.length) state.waiting.shift()(null);
+  });
+  rl.on('error', () => {
+    // EAGAIN / EIO on a tty is transient: hand back an empty line so the caller
+    // re-renders instead of dying.
+    while (state.waiting.length) state.waiting.shift()('');
+  });
+  return state;
+}
+
+/** Print a prompt and wait for one line. Resolves `null` only on real EOF. */
+function readLine(prompt = '') {
+  if (prompt) process.stdout.write(prompt);
+  const state = input();
+  if (state.lines.length) return Promise.resolve(state.lines.shift());
+  if (state.closed) return Promise.resolve(null);
+  return new Promise((resolve) => state.waiting.push(resolve));
+}
+
+function closeInput() {
+  if (!INPUT) return;
+  try {
+    INPUT.rl.close();
+  } catch {
+    /* already gone */
+  }
+  INPUT = null;
+}
+
+async function confirm() {
+  const line = await readLine('');
+  return line !== null && /^y(es)?$/i.test(line.trim());
+}
+
+async function cmdSet(args, key, flags) {
+  if (!/^thk_[a-z]+_[A-Za-z0-9_-]{20,}$/.test(key)) throw new UserError('that does not look like a Token Harbor key (thk_live_…)');
+  const old = currentKey();
+  if (old === key) {
+    info('this key is already installed — nothing to swap');
+    return { changed: false, old };
+  }
+
+  // verify before writing anything — auth, free route, real completion
+  head('install key', mask(key));
+  console.log(`  ${dim('checked first — a bad key never reaches disk')}`);
+  console.log('');
+  const pre = await preflight(key);
+  printSteps(pre.steps);
+  console.log('');
+  if (!pre.ok) throw new UserError('the new key failed the checks — nothing was changed');
+  const res = await installKeyFiles(key, flags, old);
+  if (res.changed) ensureActiveInWallet();
+  return { ...res, model: pre.model };
+}
+
+/**
+ * Work out exactly what a key change would do to every live config, without
+ * touching disk. Every replacement keeps the file valid, so the result is the
+ * same text the writer would produce — the preview is not an approximation.
+ */
+function keyWritePlan(key, old = currentKey()) {
+  const known = new Set([...(old ? [old] : [])]);
+  for (const f of targetFiles({ history: false })) for (const k of existingKeysIn(f)) known.add(k);
+  const oldKeys = [...known].filter((k) => k !== key);
+  const plan = [];
+
+  for (const f of CONFIG_FILES) {
+    let before;
+    try {
+      before = fs.readFileSync(f, 'latin1');
+    } catch {
+      continue;
+    }
+    let after = before;
+    for (const k of oldKeys) after = after.split(k).join(key);
+    // a previously purged file holds a placeholder, not a key: refill it
+    after = after.replace(/\[redacted-key:[0-9a-f]{6,}\]/g, key);
+    // and make sure the field this file actually uses carries the key
+    for (const [target, re] of KEY_FIELDS) if (target === f) after = after.replace(re, `$1${key}$2`);
+    // .bashrc may have lost its export line entirely
+    if (f === P.bashrc && !/TOKENHARBOR_API_KEY=/.test(after)) {
+      after = after.replace(/\n?$/, `\nexport TOKENHARBOR_API_KEY="${key}"\n`);
+    }
+    if (after !== before) plan.push({ file: f, before, after });
+  }
+
+  // config.json may have no `key` field at all — give it one
+  const cfg = plan.find((e) => e.file === P.thConfig);
+  if (fs.existsSync(P.thConfig)) {
+    const current = cfg ? cfg.after : fs.readFileSync(P.thConfig, 'latin1');
+    if (!/"key"\s*:\s*"/.test(current)) {
+      const j = readJson(P.thConfig, {});
+      const pretty = `${JSON.stringify({ ...j, key }, null, 2)}\n`;
+      if (cfg) cfg.after = pretty;
+      else plan.push({ file: P.thConfig, before: current, after: pretty });
+    }
+  }
+  return plan.filter((e) => e.before !== e.after);
+}
+
+/** Show what will change: red old lines, green new lines, keys always masked. */
+function renderDiff(plan, max = 3) {
+  for (const { file, before, after } of plan.slice(0, max)) {
+    console.log('');
+    console.log('  ' + bold(file.replace(HOME, '~')));
+    console.log('  ' + dim((UNI ? '─' : '-').repeat(Math.min(IN, 46))));
+    let shown = 0;
+    for (const op of diffLines(before, after)) {
+      if (op.t === ' ') continue;
+      const paint = op.t === '-' ? red : green;
+      const text = maskKeys(op.s);
+      console.log(`  ${paint(op.t)}  ${paint(len(text) > IN - 6 ? `${text.slice(0, IN - 7)}…` : text)}`);
+      if (++shown >= 6) {
+        console.log(`  ${dim('…')}`);
+        break;
+      }
+    }
+  }
+  if (plan.length > max) console.log(`\n  ${dim(`… (${plan.length - max} more file(s))`)}`);
+}
+
+/** Write a plan out, atomically, keeping the original mode (0600 near config). */
+function applyKeyWrites(plan) {
+  let touched = 0;
+  for (const { file, after } of plan) {
+    try {
+      const st = fs.statSync(file);
+      const mode = file.startsWith(path.join(HOME, '.tokenharbor')) ? 0o600 : st.mode;
+      const tmp = path.join(path.dirname(file), `.${path.basename(file)}.th-key.${process.pid}`);
+      fs.writeFileSync(tmp, after, { encoding: 'latin1', mode });
+      fs.chmodSync(tmp, mode);
+      fs.renameSync(tmp, file);
+      touched++;
+    } catch (e) {
+      warn(`could not write ${file.replace(HOME, '~')}: ${e.message}`);
+    }
+  }
+  return touched;
+}
+
+/**
+ * The single write path for a key that already passed preflight: preview, ask,
+ * write. `--yes` skips the preview and the question; `--dry-run` prints the
+ * preview and stops.
+ */
+async function installKeyFiles(key, flags, old = currentKey()) {
+  const plan = keyWritePlan(key, old);
+  if (!plan.length) {
+    info('every config already carries this key — nothing to write');
+    return { changed: false, old, touched: 0 };
+  }  if (flags.dryRun) {
+    renderDiff(plan);
+    console.log('');
+    info(`nothing changed (--dry-run) — would write ${plan.length} file(s)`);
+    return { changed: false, old, touched: 0 };
+  }
+  if (!flags.yes) {
+    renderDiff(plan);
+    console.log('');
+    process.stdout.write(`  Write ${plan.length === 1 ? 'this file' : `these ${plan.length} files`}? ${dim('[Y/n]')} `);
+    const a = await readLine('');
+    const yes = a !== null && (a.trim() === '' || /^y/i.test(a.trim()));
+    if (!yes) {
+      warn('cancelled — nothing was changed');
+      return { changed: false, old, touched: 0 };
+    }
+  }
+
+  const touched = applyKeyWrites(plan);
+  ok(`wrote ${touched} file(s)`);
+  if (!TTY) return { changed: touched > 0, old, touched };
+  console.log(`  ${dim('run `source ~/.tokenharbor/env.sh` in open shells')}`);
+
+  // optional: let the official CLI re-propagate to every detected agent
+  if (flags.connect) {
+    info('running tokenharbor connect --yes');
+    try {
+      execFileSync(path.join(P.thBin, 'tokenharbor'), ['connect', '--yes', '--env-all'], {
+        stdio: 'inherit',
+        env: { ...process.env, TOKENHARBOR_API_KEY: key },
+      });
+      ok('tokenharbor connect completed');
+    } catch (e) {
+      warn(`tokenharbor connect failed: ${e.message}`);
+    }
+  }
+  return { changed: touched > 0, old, touched };
+}
+
+/** Back-compat shim: setup wants the same write path with no preview. */
+async function writeKeyFiles(key, flags, old = currentKey()) {
+  return installKeyFiles(key, { ...flags, yes: true }, old);
+}
+/** True while `pid` is still around (EPERM means it exists but is not ours). */
+function alive(pid) {
+  try {
+    process.kill(pid, 0);
+  } catch (e) {
+    return e.code === 'EPERM';
+  }
+  // A zombie still answers to signal 0 but has already exited — without this a
+  // process that was just stopped would look alive and the scrub would be
+  // skipped for no reason.
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[0] !== 'Z';
+  } catch (e) {
+    return e.code !== 'ENOENT';
+  }
+}
+
+function waitGone(pid, ms) {
+  const until = Date.now() + ms;
+  for (;;) {
+    if (!alive(pid)) return true;
+    if (Date.now() >= until) return false;
+    nap(200);
+  }
+}
+
+/** Ask politely (SIGTERM), then insist (SIGKILL). True once it is really gone. */
+function stopProcess(pid) {
+  try {
+    process.kill(pid, 'SIGTERM');
+  } catch {
+    return true; // already gone
+  }
+  if (waitGone(pid, 2000)) return true;
+  try {
+    process.kill(pid, 'SIGKILL');
+  } catch {
+    return !alive(pid);
+  }
+  return waitGone(pid, 3000);
+}
+
+/** Which AI tool (if any) is our ancestor — i.e. we are running inside it. */
+function insideTool(id) {
+  for (const pid of ancestors()) {
+    if (pid === process.pid) continue;
+    try {
+      const cmd = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0+$/, '').replace(/\0/g, ' ');
+      if (binId(cmd) === id) return pid;
+    } catch {
+      /* the process vanished while we looked at it */
+    }
+  }
+  return 0;
+}
+
+/**
+ * A live tool keeps rewriting its own state, so a scrub done under it is undone
+ * on its next save. Stop what is running first — but only ever when asked, and
+ * remember what was stopped so it can be offered back afterwards.
+ */
+async function quiesceTools(flags, opts = {}) {
+  const gutter = !!opts.gutter;
+  const say = (t) => (gutter ? stepLine(t) : console.log(`  ${t}`));
+  const gap = () => {
+    if (!gutter) console.log('');
+  };
+  const out = { stopped: [], insideOpencode: insideTool('opencode') };
+
+  if (out.insideOpencode) {
+    if (gutter) {
+      stepLine(`${yellow('!')} running inside opencode — its database cannot be scrubbed from here`);
+    } else {
+      warn('this is running inside opencode — its database cannot be scrubbed from here');
+      next('open t from a plain terminal and pick 5 (Clean up)', 't purge --yes');
+    }
+    return out;
+  }
+  const running = runningAgents();
+  if (!running.length) {
+    if (gutter) stepLine(dim('nothing is running'));
+    return out;
+  }
+
+  gap();
+  for (const r of running) say(`${bold(r.id)} is running ${dim(`(pid ${r.pid})`)}`);
+  gap();
+
+  let go = !!flags.yes;
+  if (!go) {
+    const what = running.length === 1 ? 'it' : 'them';
+    const ask = `Stop ${what} so the database can be scrubbed? ${dim('[Y/n]')}`;
+    process.stdout.write(gutter ? stepPrompt(ask) : `  ${ask} `);
+    const a = await readLine('');
+    go = a !== null && (a.trim() === '' || /^y/i.test(a.trim()));
+  }
+  if (!go) {
+    if (gutter) stepLine(dim('left running — the opencode database will be skipped'));
+    else info('left running — the opencode database will be skipped');
+    return out;
+  }
+  for (const r of running) {
+    if (stopProcess(r.pid)) {
+      out.stopped.push(r.id);
+      if (gutter) stepLine(`${green(G.ok)} stopped ${r.id} (pid ${r.pid})`);
+      else info(`stopped ${r.id} (pid ${r.pid})`);
+    } else {
+      if (gutter) stepLine(`${yellow('!')} could not stop ${r.id} (pid ${r.pid}) — its database will be skipped`);
+      else warn(`could not stop ${r.id} (pid ${r.pid}) — its database will be skipped`);
+    }
+  }
+  return out;
+}
+
+/** Start tools again, detached, so the fresh session reads the new config. */
+function relaunchTools(ids) {
+  let started = 0;
+  for (const id of ids) {
+    const bin = (AGENT_BINS[id] || [id])[0];
+    if (!onPath(bin)) continue;
+    try {
+      const { spawn } = require('node:child_process');
+      const child = spawn(bin, [], { detached: true, stdio: 'ignore', cwd: HOME });
+      child.unref();
+      started++;
+    } catch (e) {
+      warn(`could not start ${id}: ${e.message}`);
+    }
+  }
+  if (started) ok(`started ${started} tool(s) in the background — they read the new key`);
+  else warn('nothing could be started automatically — open your tool yourself');
+}
+
+/**
+ * The agent we are running inside, if any — the ancestor process that the tool
+ * deliberately avoids stopping mid-run. Returns `{ id, pid }` or null.
+ */
+function sessionAgent() {
+  for (const pid of ancestors()) {
+    if (pid === process.pid) continue;
+    try {
+      const cmd = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0+$/, '').replace(/\0/g, ' ');
+      const id = binId(cmd);
+      if (id) return { id, pid };
+    } catch {
+      /* the process vanished while we looked at it */
+    }
+  }
+  return null;
+}
+
+/** Every live descendant of `root` (deepest first), then `root` itself. */
+function processTree(root) {
+  const kids = new Map();
+  let pids = [];
+  try {
+    pids = fs.readdirSync('/proc').filter((n) => /^\d+$/.test(n)).map(Number);
+  } catch {
+    return [root];
+  }
+  for (const pid of pids) {
+    try {
+      const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+      const ppid = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1]);
+      const arr = kids.get(ppid);
+      if (arr) arr.push(pid);
+      else kids.set(ppid, [pid]);
+    } catch {
+      /* gone */
+    }
+  }
+  const out = [];
+  const walk = (pid) => {
+    for (const c of kids.get(pid) || []) walk(c);
+    out.push(pid);
+  };
+  walk(root);
+  return out;
+}
+
+/**
+ * After a switch / rotate / forget is fully done, if we are running INSIDE an
+ * agent session it keeps using the old key until it is reopened. Offer to close
+ * it — but only on an explicit yes, only after all the work is finished, and
+ * never in a non-interactive shell. The actual close is handed to a detached
+ * process that waits two seconds, so the confirmation line is already on screen
+ * and `t` has exited cleanly before anything dies.
+ */
+async function offerSessionClose() {
+  const agent = sessionAgent();
+  if (!agent) return false;
+
+  if (!IN_TTY || !OUT_TTY) {
+    console.log(`  ${dim('→')} ${dim(`reopen ${agent.id} to use the new key in this session`)}`);
+    return false;
+  }
+
+  console.log('');
+  console.log(`  ${yellow('!')} this session (${bold(agent.id)} pid ${agent.pid}) is still using the old key`);
+  console.log(`    ${dim(`close it now? you will need to reopen ${agent.id} to use the new key`)}`);
+  process.stdout.write(`  ${dim('[y/N]')} ${accent(G.arrow)} `);
+  const answer = await readLine('');
+  const yes = answer !== null && /^y(es)?$/i.test(answer.trim());
+  if (!yes) {
+    console.log(`  ${dim('→')} ${dim(`exit and reopen ${agent.id} to use the new key in this session`)}`);
+    return false;
+  }
+
+  if (!alive(agent.pid)) {
+    console.log(`  ${dim('·')} ${dim(`could not close ${agent.id} automatically — exit and reopen it`)}`);
+    return false;
+  }
+  console.log(`  ${dim('·')} ${dim(`closing ${agent.id} in 2s — reopen it to use the new key`)}`);
+  try {
+    const tree = processTree(agent.pid);
+    const { spawn } = require('node:child_process');
+    const child = spawn('sh', ['-c', `sleep 2; kill -TERM ${tree.join(' ')} 2>/dev/null || true`], {
+      detached: true,
+      stdio: 'ignore',
+    });
+    child.unref();
+  } catch {
+    console.log(`  ${dim('·')} ${dim(`could not close ${agent.id} automatically — exit and reopen it`)}`);
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Every command that changes something first proves the key it will keep still
+ * works. Purging while the live key is rejected would erase the only working
+ * copies you have, so the check runs before anything is touched.
+ */
+async function requireWorkingKey(flags, action) {
+  if (flags && flags.verified) return true;
+  const cur = currentKey();
+  if (!cur) {
+    warn('no key installed — nothing to verify');
+    return true;
+  }
+  process.stdout.write(dim('  checking the current key… '));
+  const v = await verifyKey(cur);
+  if (v.ok) {
+    console.log(green(`✓ works (${v.count} models)`));
+    return true;
+  }
+  console.log(red(`✗ rejected (${v.code || v.status})`));
+  if (flags.force) {
+    warn('the current key is rejected — continuing only because --force was given');
+    return true;
+  }
+  throw new UserError(
+    `the current key ${mask(cur)} is rejected, so ${action} would leave you with no working key.\n` +
+      '  install a working key first (t replace), or pass --force'
+  );
+}
+
+/**
+ * The one place that erases keys from disk.
+ *
+ * `keep` may stay (the active key, and everything in the wallet). `forget` is
+ * erased even when the wallet still lists it — which is exactly what a switch
+ * needs (erase from disk, keep in keys.json) and what a rotate needs (erase and
+ * drop from keys.json, done by the caller).
+ */
+function scrubOnDisk({ inv, keep, forget, refillKey, flags, quiet = false }) {
+  const keepList = [...new Set(keep)].filter(Boolean);
+  const forgetList = [...new Set(forget)].filter(Boolean);
+  const keepSet = new Set(keepList);
+
+  const known = new Set();
+  for (const f of inv.files) for (const k of f.keys) known.add(k);
+  if (inv.db) for (const k of inv.db.keys()) known.add(k);
+  for (const k of keepList) known.add(k);
+  for (const k of forgetList) known.add(k);
+  const knownList = [...known];
+
+  const say = (m) => {
+    if (!quiet) info(m);
+  };
+  let redacted = 0;
+  let shredded = 0;
+
+  for (const f of targetFiles({ history: !flags.noHistory })) {
+    const isBackup = /\.th-backup|\.bak\.\d+$|\.bak$/.test(f);
+    if (isBackup && !flags.keepBackups) {
+      // only destroy a backup that actually holds something we are erasing
+      if (!existingKeysIn(f).some((k) => !keepSet.has(k))) continue;
+      if (flags.dryRun) {
+        say(`would shred ${f.replace(HOME, '~')}`);
+        shredded++;
+      } else if (shred(f)) {
+        say(`shredded ${f.replace(HOME, '~')}`);
+        shredded++;
+      }
+      continue;
+    }
+    if (writeAtomic(f, (txt) => scrubText(txt, knownList, keepList), flags.dryRun)) {
+      redacted++;
+      say(`${flags.dryRun ? 'would redact' : 'redacted'} ${f.replace(HOME, '~')}`);
+    }
+  }
+
+  // Live configs must not be left pointing at a placeholder, or the next shell
+  // starts with a dead TOKENHARBOR_API_KEY. Put the active key back.
+  if (refillKey && !flags.noRefill && !flags.dryRun) {
+    for (const f of CONFIG_FILES) {
+      if (!fs.existsSync(f)) continue;
+      if (writeAtomic(f, (txt) => txt.replace(/\[redacted-key:[0-9a-f]{6,}\]/g, refillKey), false)) {
+        say(`refilled ${f.replace(HOME, '~')} with the active key`);
+      }
+    }
+  }
+
+  let dbRows = 0;
+  let dbSkipped = false;
+  if (!flags.noSqlite && fs.existsSync(P.db)) {
+    const stillRunning = !!insideTool('opencode') || runningAgents().some((r) => r.id === 'opencode');
+    if (stillRunning && !flags.force) {
+      dbSkipped = true;
+      if (!quiet) {
+        warn('opencode is still running — the database was skipped');
+        warn('a live session rewrites its transcript, so scrubbing it now would be undone');
+      }
+    } else {
+      dbRows = purgeDb(knownList, keepList, flags);
+    }
+  }
+
+  return { redacted, shredded, dbRows, dbSkipped, keepList, forgetList };
+}
+
+async function cmdPurge(args, flags) {
+  const cur = currentKey();
+  head('clean up', cur ? mask(cur) : 'no key installed');
+
+  // gate: never destroy old copies while the key we are keeping is broken
+  await requireWorkingKey(flags, 'purging');
+
+  const keep = [...expectedKeys(cur)];
+  if (flags.keepOld && flags.oldKey) keep.push(flags.oldKey);
+  const forget = [...(flags.forget || []), ...(flags.keys || [])];
+  const keepList = [...new Set(keep.filter((k) => !forget.includes(k)))];
+
+  const inv = buildInventory();
+  const known = new Set();
+  for (const f of inv.files) for (const k of f.keys) known.add(k);
+  if (inv.db) for (const k of inv.db.keys()) known.add(k);
+  for (const k of forget) known.add(k);
+  for (const k of keepList) known.add(k);
+  const knownList = [...known];
+
+  const others = knownList.filter((k) => !keepList.includes(k));
+  if (!others.length) {
+    console.log('');
+    ok('nothing to purge — every known location already matches the current key');
+    return;
+  }
+  // Full keys are the scary ones; short fragments are still traces, so they are
+  // erased too — but they are not counted as credentials.
+  const stale = others.filter((k) => k.length >= MIN_KEY_LEN);
+  const fragments = others.filter((k) => k.length < MIN_KEY_LEN);
+  group(`purging ${stale.length} key(s)${fragments.length ? ` + ${fragments.length} fragment(s)` : ''}`);
+  for (const k of stale) console.log(`  ${red(G.dot)} ${mask(k)} ${dim('#' + fp(k))}`);
+  for (const k of fragments.slice(0, 5)) console.log(`  ${yellow(G.idle)} ${mask(k)} ${dim('(fragment)')}`);
+  console.log('');
+  if (!flags.yes) {
+    process.stdout.write(`  proceed? ${dim('[y/N]')} `);
+    if (!(await confirm())) {
+      warn('cancelled — nothing changed');
+      return;
+    }
+  }
+
+  // Stop the tools that hold these files open before touching anything: a live
+  // session rewrites its own state, and would undo a scrub on its next save.
+  const q = flags.noSqlite || flags.force ? { stopped: [], insideOpencode: false } : await quiesceTools(flags);
+
+  // config + history + logs + sqlite, all through the one scrub engine
+  const r = scrubOnDisk({ inv, keep: keepList, forget, refillKey: cur, flags });
+  const { redacted, shredded, dbRows } = r;
+
+  console.log('');
+  if (flags.dryRun) {
+    info(`nothing changed (--dry-run) — would redact ${redacted} file(s), shred ${shredded} backup(s), clean ${dbRows} db row(s)`);
+    return;
+  }
+  ok(`${redacted} file(s) redacted, ${shredded} backup(s) shredded, ${dbRows} db row(s) cleaned`);
+  {
+    const left = countStale(buildInventory(), cur);
+    if (left) {
+      warn(`${left} stale location(s) survived`);
+      next('open t and pick 5 (Clean up) again', 't purge --force');
+    } else {
+      ok('no stale key left anywhere on disk');
+    }
+    console.log(dim(`\n  revoke the old key at ${GATEWAY}/dashboard/api-keys`));
+    console.log(dim('  only revocation makes it unusable; deletion alone just hides it'));
+  }
+
+  // offer back what we stopped — never start anything unasked
+  if (!flags.yes && q.stopped.length) {
+    console.log('');
+    process.stdout.write(`  Start ${q.stopped.join(' · ')} again? ${dim('[y/N]')} `);
+    if (await confirm()) relaunchTools(q.stopped);
+  }
+}
+
+function purgeDb(known, keep, flags, retry = true) {
+  const { DatabaseSync } = require('node:sqlite');
+  let db;
+  try {
+    db = new DatabaseSync(P.db);
+  } catch (e) {
+    if (retry) {
+      // it may just be finishing a checkpoint — wait once, then try again
+      nap(600);
+      return purgeDb(known, keep, flags, false);
+    }
+    warn(`cannot open the opencode database (${e.message}) — it is left as it is`);
+    return 0;
+  }
+  let rows = 0;
+  try {
+    const cols = sqliteTextColumns(db);
+    for (const { table, columns } of cols) {
+      for (const col of columns) {
+        let hits;
+        try {
+          hits = db
+            .prepare(`SELECT rowid AS rid, ${JSON.stringify(col)} AS v FROM ${JSON.stringify(table)} WHERE ${JSON.stringify(col)} LIKE '%thk_%'`)
+            .all();
+        } catch {
+          continue;
+        }
+        for (const h of hits) {
+          if (typeof h.v !== 'string') continue;
+          const next = scrubText(h.v, known, keep);
+          if (next === h.v) continue;
+          rows++;
+          if (flags.dryRun) continue;
+          try {
+            db.prepare(`UPDATE ${JSON.stringify(table)} SET ${JSON.stringify(col)} = ? WHERE rowid = ?`).run(next, h.rid);
+          } catch (e) {
+            warn(`${table}.${col}: ${e.message}`);
+          }
+        }
+      }
+    }
+    if (!flags.dryRun && rows) {
+      info(`cleaning ${table_count(db)} table(s), vacuuming`);
+      db.exec('VACUUM');
+    }
+  } finally {
+    db.close();
+  }
+  return rows;
+}
+
+function table_count(db) {
+  try {
+    return db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type='table'").get().n;
+  } catch {
+    return '?';
+  }
+}
+
+function cmdVerify() {
+  const cur = currentKey();
+  const inv = buildInventory();
+  const expected = expectedKeys(cur);
+  const stale = [];
+  for (const f of inv.files) {
+    for (const k of f.keys) if (!expected.has(k) && k.length >= MIN_KEY_LEN) stale.push({ where: f.file, k });
+  }
+  if (inv.db) for (const k of inv.db.keys()) if (!expected.has(k) && k.length >= MIN_KEY_LEN) stale.push({ where: P.db, k });
+
+  head('leftovers', stale.length ? `${stale.length} found` : 'clean');
+  if (!stale.length) {
+    console.log('');
+    ok('no key outside the wallet exists on disk');
+    return 0;
+  }
+  console.log('');
+  for (const s of stale) console.log(`  ${red(G.dot)} ${pad(s.where.replace(HOME, '~'), 38)} ${mask(s.k)}`);
+  console.log('');
+  fail(`${stale.length} stale location(s) remain`);
+  next('open t and pick 5 (Clean up)', 't purge --yes');
+  return 1;
+}
+
+/** Where a tool keeps its key, and whether it actually points at ours. */
+function agentConfigCheck(id, cur) {
+  let candidates = (AGENT_CONFIG[id] || []).map((r) => path.join(HOME, r)).filter((f) => fs.existsSync(f));
+  if (!candidates.length) {
+    for (const rel of AGENT_PATHS[id] || []) {
+      const p = path.join(HOME, rel);
+      let st;
+      try {
+        st = fs.statSync(p);
+      } catch {
+        continue;
+      }
+      if (st.isFile()) candidates.push(p);
+      else for (const f of walk(p)) if (/\.(json|jsonc|toml|ya?ml)$/i.test(f)) candidates.push(f);
+    }
+  }
+  if (!candidates.length) return { ok: false, soft: true, note: 'no config file yet' };
+
+  let sawTokenHarbor = false;
+  for (const f of candidates) {
+    let txt;
+    try {
+      txt = fs.readFileSync(f, 'latin1');
+    } catch {
+      continue;
+    }
+    const wired = /tokenharbor/i.test(txt) || /TOKENHARBOR_API_KEY/.test(txt) || (cur && txt.includes(cur));
+    if (!wired) continue;
+    sawTokenHarbor = true;
+    if (/\.json$/i.test(f)) {
+      try {
+        JSON.parse(txt);
+      } catch {
+        return { ok: false, note: `invalid JSON in ${f.replace(HOME, '~')}` };
+      }
+    }
+    return { ok: true, note: 'configured' };
+  }
+  return { ok: false, soft: !sawTokenHarbor, note: 'not configured for Token Harbor' };
+}
+
+/**
+ * Answer "why isn't this working?" in one pass: every link in the chain, then
+ * the smallest next step that fixes whatever is broken.
+ */
+async function cmdDoctor() {
+  const cur = currentKey();
+  head('doctor', cur ? `#${fp(cur)}` : 'no key installed');
+  const steps = [];
+  const fixes = [];
+
+  if (cur) steps.push({ ok: true, label: 'current key', detail: mask(cur) });
+  else {
+    steps.push({ ok: false, label: 'current key', detail: 'none installed' });
+    fixes.push(['open t and pick 1 (Set up this machine)', 't setup']);
+  }
+
+  const v = cur ? await verifyKey(cur) : { ok: false };
+  steps.push(
+    v.ok
+      ? { ok: true, label: 'gateway', detail: `${GATEWAY.replace(/^https?:\/\//, '')} reachable · ${v.count} models` }
+      : { ok: false, label: 'gateway', detail: `no answer (${v.code || v.status})` }
+  );
+
+  const free = v.ok ? v.ids.filter((id) => id.endsWith(':free')) : [];
+  if (cur) {
+    steps.push(
+      free.length
+        ? { ok: true, label: 'free route', detail: `${free.length} available` }
+        : { ok: false, label: 'free route', detail: 'this key exposes no :free model' }
+    );
+  }
+  if (cur && free.length) {
+    const chosen = free.includes('deepseek-v4.1-flash:free') ? 'deepseek-v4.1-flash:free' : free[0];
+    const p = await gatewayProbe(cur, chosen);
+    const used = Number(p.usedPct);
+    steps.push(
+      p.ok
+        ? {
+            ok: true,
+            label: 'plan',
+            detail: `${p.plan || '?'} · ${Number.isFinite(used) ? `${Math.max(0, 100 - used)}% left` : 'allowance unknown'}${p.resets ? ` · resets ${stamp(p.resets)}` : ''}`,
+          }
+        : { ok: false, label: 'plan', detail: `no completion (${p.code || p.status})` }
+    );
+    if (!p.ok) fixes.push(['open t and pick 2 (Status & models)', 't status']);
+  }
+  if (cur && !v.ok) fixes.push(['open t and pick 3 (Replace key)', 't set <KEY>']);
+
+  const list = await agentList();
+  const linked = list.filter((a) => a.linked && a.detected);
+  for (const a of linked) {
+    const r = agentConfigCheck(a.id, cur);
+    steps.push({ ok: r.ok, soft: !!r.soft, label: a.label || a.id, detail: r.note });
+    if (!r.ok && !r.soft) fixes.push(['open t and pick 4 (Link & restart tools)', `t connect ${a.id}`]);
+  }
+  if (!linked.length) steps.push({ ok: false, soft: true, label: 'AI tools', detail: 'none linked yet' });
+
+  const stale = countStale(buildInventory(), cur);
+  steps.push(
+    stale ? { ok: false, label: 'leftovers', detail: `${stale} stale location(s)` } : { ok: true, label: 'leftovers', detail: 'none on disk' }
+  );
+  if (stale) fixes.push(['open t and pick 5 (Clean up)', 't purge --yes']);
+
+  if (fs.existsSync(P.db)) {
+    if (runningAgents().some((r) => r.id === 'opencode')) {
+      steps.push({ ok: false, soft: true, label: 'database', detail: 'opencode is running — a purge will stop it' });
+    } else if (insideTool('opencode')) {
+      steps.push({ ok: false, soft: true, label: 'database', detail: 'you are inside opencode — purge from a plain terminal' });
+    } else {
+      steps.push({ ok: true, label: 'database', detail: 'free — nothing is holding it open' });
+    }
+  }
+
+  console.log('');
+  printSteps(steps);
+
+  const bad = steps.filter((s) => !s.ok && !s.soft);
+  console.log('');
+  if (!bad.length) {
+    ok('everything checks out — your tools can reach Token Harbor');
+    return 0;
+  }
+  fail(`${bad.length} problem(s) found`);
+  const seen = new Set();
+  const shown = [];
+  for (const f of fixes) {
+    const k = `${f[0]}|${f[1]}`;
+    if (seen.has(k)) continue;
+    seen.add(k);
+    shown.push(f);
+  }
+  const body = [];
+  if (shown.length) {
+    body.push('');
+    body.push(dim('SUGGESTIONS'));
+    for (const row of shown.slice(0, 4)) {
+      body.push(`${dim(G.to)} ${row[0]}`);
+      if (row[1]) body.push(`  ${dim(`advanced: ${row[1]}`)}`);
+    }
+  }
+  doneScreen({
+    title: 'doctor',
+    ok: false,
+    summary: `${bad.length} problem(s) found`,
+    body,
+    next: 'fix the first suggestion, then run t doctor again',
+    hints: [
+      ['t doctor', 'check every link again'],
+      ['t agents', 'see how to launch each tool'],
+    ],
+  });
+  return 1;
+}
+
+async function cmdRotate(args, key, flags) {
+  const r = await cmdSet(args, key, flags);
+  if (!r.changed || flags.dryRun) return;
+  console.log('');
+  // rotate is a full replacement: the old key is erased from disk *and* leaves
+  // the wallet. A switch keeps it in the wallet instead.
+  await cmdPurge(args, { ...flags, oldKey: r.old, forget: r.old ? [r.old] : [] });
+  if (r.old) walletDrop(r.old);
+  console.log('');
+  const code = await cmdVerify();
+  await offerSessionClose();
+  return code;
+}
+
+// -------------------------------------------------------------------- agents
+//
+// A brand-new user has a key but nothing wired up. These helpers find the AI
+// tools on the machine, let you link them all (or pick), and restart them so
+// the new config is actually read.
+
+const AGENT_PATHS = {
+  opencode: ['.config/opencode', '.opencode'],
+  'claude-code': ['.claude', '.config/claude'],
+  codex: ['.codex'],
+  codebuddy: ['.codebuddy'],
+  continue: ['.continue'],
+  aider: ['.aider.conf.yml', '.aider'],
+  openclaw: ['.openclaw'],
+  pi: ['.pi'],
+  omp: ['.omp'],
+  hermes: ['.hermes'],
+  'qwen-code': ['.qwen'],
+  goose: ['.config/goose'],
+  crush: ['.config/crush'],
+  zed: ['.config/zed'],
+  'kilo-code': ['.config/kilo'],
+  'open-webui': ['.open-webui'],
+  cursor: ['.cursor'],
+  'cherry-studio': ['.config/CherryStudio'],
+};
+
+const AGENT_BINS = {
+  opencode: ['opencode'],
+  'claude-code': ['claude'],
+  codex: ['codex'],
+  codebuddy: ['codebuddy'],
+  aider: ['aider'],
+  'qwen-code': ['qwen'],
+  openclaw: ['openclaw'],
+  pi: ['pi'],
+  omp: ['omp'],
+  hermes: ['hermes'],
+  goose: ['goose'],
+  crush: ['crush'],
+  zed: ['zed'],
+};
+
+// Where each tool actually keeps the key it was given — used by `doctor` to
+// prove a tool is wired up rather than merely present.
+const AGENT_CONFIG = {
+  opencode: ['.config/opencode/opencode.json', '.config/opencode/opencode.jsonc'],
+  'claude-code': ['.claude/settings.json'],
+  codex: ['.codex/config.toml'],
+  codebuddy: ['.codebuddy/settings.json'],
+  continue: ['.continue/config.json'],
+  aider: ['.aider.conf.yml'],
+  pi: ['.pi/agent/models.json'],
+  'qwen-code': ['.qwen/settings.json'],
+  openclaw: ['.openclaw/config.json'],
+  omp: ['.omp/config.json'],
+  hermes: ['.hermes/config.json'],
+  goose: ['.config/goose/config.yaml'],
+  crush: ['.config/crush/crush.json'],
+};
+
+function onPath(cmd) {
+  for (const dir of (process.env.PATH || '').split(':')) {
+    if (dir && fs.existsSync(path.join(dir, cmd))) return true;
+  }
+  return false;
+}
+
+function loadRegistry() {
+  // the official CLI ships the authoritative id + label list
+  try {
+    const mod = require('node:module');
+    const agentsPath = path.join(HOME, '.tokenharbor', 'cli', 'src', 'agents.mjs');
+    if (!fs.existsSync(agentsPath)) return null;
+    const { pathToFileURL } = require('node:url');
+    return { url: pathToFileURL(agentsPath).href };
+  } catch {
+    return null;
+  }
+}
+
+async function agentList() {
+  let registry = [];
+  const mod = loadRegistry();
+  if (mod) {
+    try {
+      const m = await import(mod.url);
+      registry = (m.AGENTS || []).map((a) => ({ id: a.id, label: a.label || a.id }));
+    } catch {
+      registry = [];
+    }
+  }
+  if (!registry.length) {
+    registry = Object.keys(AGENT_PATHS).map((id) => ({ id, label: id }));
+  }
+  // native agents the official connector does not ship yet
+  for (const [id, spec] of Object.entries(NATIVE_AGENTS)) {
+    if (!registry.some((a) => a.id === id)) registry.push({ id, label: spec.label || id });
+  }
+  const connected = new Set(Object.keys(readJson(P.thConfig, {}).connected || {}));
+  return registry.map((a) => {
+    const found = agentCandidates(a.id, a.label).some((p) => fs.existsSync(p));
+    const bin = (AGENT_BINS[a.id] || [a.id]).some(onPath);
+    return {
+      ...a,
+      detected: found || bin,
+      linked: connected.has(a.id),
+      byBin: bin,
+      byPath: found,
+      config: agentConfigFile(a.id),
+    };
+  });
+}
+
+// How to launch each tool, and what to do once inside. One source of truth for
+// the completion screen and `t agents` — no per-agent hints anywhere else.
+const AGENT_HINTS = {
+  'claude-code': { name: 'claude', cmd: 'claude', note: '/model to switch' },
+  codex: { name: 'codex', cmd: 'codex', note: 'uses $TOKENHARBOR_API_KEY' },
+  codebuddy: { name: 'codebuddy', cmd: 'codebuddy', note: 'provider preconfigured' },
+  opencode: { name: 'opencode', cmd: 'opencode', note: 'pick "Token Harbor"' },
+  continue: { name: 'continue', cmd: '', note: 'pick "Token Harbor" in the model dropdown' },
+  aider: { name: 'aider', cmd: 'aider --model openai/deepseek-v4.1-flash:free', note: '' },
+  openclaw: { name: 'openclaw', cmd: '', note: 'pick tokenharbor/deepseek-v4.1-flash:free' },
+  pi: { name: 'pi', cmd: '/model → tokenharbor/…', note: '' },
+  omp: { name: 'omp', cmd: '/model → tokenharbor/…', note: '' },
+  hermes: { name: 'hermes', cmd: 'hermes model → configure', note: '' },
+  'qwen-code': { name: 'qwen', cmd: 'qwen', note: '' },
+  goose: { name: 'goose', cmd: 'goose', note: '' },
+  crush: { name: 'crush', cmd: 'crush', note: '' },
+  zed: { name: 'zed', cmd: 'zed', note: 'settings → AI provider' },
+  cursor: { name: 'cursor', cmd: '', note: 'pick "Token Harbor" in the model dropdown' },
+  cline: { name: 'cline', cmd: '', note: 'pick "Token Harbor" in the provider list' },
+  'kilo-code': { name: 'kilo', cmd: '', note: 'pick "Token Harbor" in the provider list' },
+  'open-webui': { name: 'open-webui', cmd: '', note: 'add an OpenAI-compatible connection' },
+  'cherry-studio': { name: 'cherry', cmd: '', note: 'add an OpenAI-compatible provider' },
+  n8n: { name: 'n8n', cmd: '', note: 'configure in its credentials' },
+  dify: { name: 'dify', cmd: '', note: 'configure in its model settings' },
+  openhands: { name: 'openhands', cmd: '', note: 'configure in its settings' },
+  langflow: { name: 'langflow', cmd: '', note: 'configure in its settings' },
+  chatbox: { name: 'chatbox', cmd: '', note: 'configure in its settings' },
+  lobechat: { name: 'lobe', cmd: '', note: 'configure in its settings' },
+};
+
+/**
+ * Agents the official connector does not know yet. th-key writes their config
+ * itself. CodeBuddy merges `settings.json.env` into process.env at startup and
+ * then reads the usual OpenAI/Anthropic variables, so one env block is enough.
+ */
+const NATIVE_AGENTS = {
+  codebuddy: {
+    label: 'CodeBuddy',
+    file: P.codebuddyCfg,
+    env: (key) => ({
+      OPENAI_BASE_URL: `${GATEWAY}/v1`,
+      OPENAI_API_KEY: key,
+      ANTHROPIC_BASE_URL: GATEWAY,
+      ANTHROPIC_AUTH_TOKEN: key,
+    }),
+  },
+};
+
+/** Merge the provider env into a native agent's settings.json (0600, atomic). */
+function nativeApply(id, key) {
+  const spec = NATIVE_AGENTS[id];
+  if (!spec) return null;
+  let current = {};
+  try {
+    current = JSON.parse(fs.readFileSync(spec.file, 'utf8')) || {};
+  } catch {
+    current = {};
+  }
+  if (typeof current !== 'object' || Array.isArray(current)) current = {};
+  const env = { ...(current.env && typeof current.env === 'object' ? current.env : {}), ...spec.env(key) };
+  const body = `${JSON.stringify({ ...current, env }, null, 2)}\n`;
+  const tmp = `${spec.file}.th-${process.pid}`;
+  fs.mkdirSync(path.dirname(spec.file), { recursive: true });
+  fs.writeFileSync(tmp, body, { encoding: 'utf8', mode: 0o600 });
+  fs.chmodSync(tmp, 0o600);
+  fs.renameSync(tmp, spec.file);
+  return spec.file;
+}
+
+/** Remember that a native agent is linked (the CLI records its own). */
+function rememberConnected(ids) {
+  if (!ids.length) return;
+  let cfg;
+  try {
+    cfg = JSON.parse(fs.readFileSync(P.thConfig, 'utf8'));
+  } catch {
+    return; // never rewrite a config we cannot read
+  }
+  const connected = { ...(cfg.connected || {}) };
+  for (const id of ids) connected[id] = { at: isoMin() };
+  const body = `${JSON.stringify({ ...cfg, connected }, null, 2)}\n`;
+  writeAtomic(P.thConfig, () => body, false);
+}
+
+// Agents that are a GUI app or browser service: there is no CLI to launch and
+// no config file we can point at a key, so they are never claimed as "ready".
+const GUI_ONLY = new Set([
+  'cursor',
+  'cline',
+  'kilo-code',
+  'cherry-studio',
+  'open-webui',
+  'chatbox',
+  'lobechat',
+  'n8n',
+  'dify',
+  'openhands',
+  'langflow',
+]);
+
+/**
+ * Where an agent keeps its config, as absolute paths: the declared locations
+ * plus the macOS and Windows variants. Only an existing path counts.
+ */
+function agentCandidates(id, label) {
+  const rels = AGENT_PATHS[id] || [`.${id}`, `.config/${id}`];
+  const out = rels.map((r) => path.join(HOME, r));
+  const names = [id, label].filter(Boolean);
+  for (const n of names) out.push(path.join(HOME, 'Library', 'Application Support', n));
+  if (process.env.APPDATA) for (const n of names) out.push(path.join(process.env.APPDATA, n));
+  return out;
+}
+
+/** The config file this agent actually has on disk, else where it would go. */
+function agentConfigFile(id) {
+  const cands = (AGENT_CONFIG[id] || []).map((r) => path.join(HOME, r));
+  return cands.find((f) => fs.existsSync(f)) || cands[0] || null;
+}
+
+/** `Continue (VS Code / JetBrains)` → `Continue` */
+function shortLabel(label) {
+  return String(label || '')
+    .replace(/\s*\(.*$/, '')
+    .trim();
+}
+
+function agentShortName(a) {
+  const h = AGENT_HINTS[a.id];
+  return (h && h.name) || shortLabel(a.label) || a.id;
+}
+
+/** What you do to use this tool: a shell command, or an in-app instruction. */
+function agentAction(r) {
+  const a = r.a;
+  if (!a.detected) return 'not installed';
+  if (!a.linked) return `run: t connect ${a.id}`;
+  if (GUI_ONLY.has(a.id)) return 'GUI — configure manually';
+  const h = AGENT_HINTS[a.id];
+  if (h && h.cmd) return `${G.arrow} ${h.cmd}`;
+  if (h && h.note) return h.note;
+  return `${G.arrow} ${agentShortName(a)}`;
+}
+
+/** The dim trailing note, only when the action already used the command slot. */
+function agentNote(r) {
+  const a = r.a;
+  if (!a.linked) return '';
+  const h = AGENT_HINTS[a.id];
+  return h && h.cmd ? h.note || '' : '';
+}
+
+/** A shared ending for setup / link: the agent names, wrapped, one next step. */
+function linkedDoneScreen(entries, title) {
+  // the completion screen uses the tool's own name, not the short table name
+  const names = entries.map((a) => shortLabel(a.label) || agentShortName(a));
+  const rows = wrapNames(names, 5);
+  doneScreen({
+    title,
+    summary: `${names.length} agent${names.length === 1 ? '' : 's'} configured`,
+    body: rows.length ? ['', ...rows] : ['', dim('none yet — t connect <tool>')],
+    next: 'open a NEW terminal — every tool is ready to use',
+    hints: [
+      ['t agents', 'see how to launch each one'],
+      ['t help', 'every command, one page'],
+    ],
+  });
+}
+
+/**
+ * `t agents`: only what is actually on this machine. Nothing is listed because
+ * the official registry knows its name — an agent is installed only when its
+ * config directory (or its binary) was found.
+ */
+async function cmdAgents(flags = {}) {
+  const all = await agentList();
+  const cur = currentKey();
+  const up = all.filter((a) => a.detected);
+  const down = all.filter((a) => !a.detected);
+  const rows = (flags.all ? [...up, ...down] : up).map((a) => ({
+    a,
+    check: a.linked ? agentConfigCheck(a.id, cur) : null,
+  }));
+  for (const r of rows) {
+    r.name = agentShortName(r.a);
+    r.action = agentAction(r);
+    r.note = agentNote(r);
+  }
+
+  if (flags.json) {
+    console.log(
+      JSON.stringify(
+        rows.map((r) => ({ id: r.a.id, installed: !!r.a.detected, linked: !!r.a.linked, config: r.a.config || null })),
+        null,
+        2
+      )
+    );
+    return 0;
+  }
+
+  if (OUT_TTY) panel('Token Harbor · agents');
+  else {
+    console.log('');
+    console.log('  Token Harbor · agents');
+  }
+  console.log('');
+
+  if (!rows.length) {
+    console.log(`  ${dim('no agents detected on this machine')}`);
+    console.log(`  ${dim('install one, then run `t connect`')}`);
+    console.log('');
+    return 0;
+  }
+
+  const nameW = Math.max(6, ...rows.map((r) => len(r.name)));
+  const room = Math.max(8, IN - 6 - nameW);
+  const noteW = Math.max(0, ...rows.map((r) => (r.note ? len(r.note) : 0)));
+  const actionW = Math.max(0, ...rows.map((r) => (r.note ? len(r.action) : 0)));
+  // the note column only exists when it genuinely fits beside the action
+  const withNotes = noteW > 0 && IN - 6 - nameW - actionW - 2 >= noteW;
+
+  let problems = 0;
+  const paint = (r) => {
+    const broken = r.a.linked && r.check && !r.check.ok && !r.check.soft;
+    if (r.a.detected && broken) problems++;
+    const icon = !r.a.detected ? dim(G.ring) : broken ? red(G.no) : r.a.linked ? green(G.ok) : yellow(G.ring);
+    let action = r.action;
+    if (len(action) > room) action = `${action.slice(0, Math.max(1, room - 1))}…`;
+    const showNote = withNotes && !!r.note && len(action) <= actionW;
+    const body = showNote ? `${pad(action, actionW)}  ${dim(r.note)}` : action;
+    console.log(`   ${icon} ${pad(r.name, nameW)} ${r.a.detected ? body : dim(body)}`);
+  };
+
+  rows.filter((r) => r.a.detected).forEach(paint);
+  if (rows.some((r) => !r.a.detected)) {
+    console.log('');
+    console.log(`   ${dim(`not installed (${rows.filter((r) => !r.a.detected).length})`)}`);
+    rows.filter((r) => !r.a.detected).forEach(paint);
+  }
+
+  console.log('');
+  console.log(`   ${dim(pad('env', 6))} ${dim('source ~/.tokenharbor/env.sh')}`);
+  console.log(`   ${dim(pad('help', 6))} ${dim('t help --all')}`);
+  console.log('');
+  return problems ? 1 : 0;
+}
+
+/** `t test-glyphs`: does this terminal draw every glyph the tool relies on? */
+function cmdTestGlyphs() {
+  head('terminal glyphs', 'one per line — a blank or a box means trouble');
+  console.log('');
+  const rows = [
+    ['[1]', 'ASCII', 'step marker'],
+    ['│', 'U+2502', 'vertical'],
+    ['╰', 'U+2570', 'rounded corner'],
+    ['─', 'U+2500', 'horizontal'],
+    ['▶', 'U+25B6', 'right arrow'],
+    ['✓', 'U+2713', 'check'],
+    ['✗', 'U+2717', 'cross'],
+    ['●', 'U+25CF', 'filled circle'],
+    ['○', 'U+25CB', 'empty circle'],
+    ['█', 'U+2588', 'full block'],
+    ['░', 'U+2591', 'light block'],
+    ['❯', 'U+276F', 'prompt arrow'],
+  ];
+  const w = Math.max(...rows.map((r) => len(r[0])));
+  for (const [glyph, hex, label] of rows) {
+    console.log(`  ${pad(glyph, w)}  ${dim(pad(hex, 8))} ${label}`);
+  }
+  console.log('');
+  console.log(`  ${dim('a tofu box, a blank column or a misaligned glyph means the font')}`);
+  console.log(`  ${dim('is missing it — run with TH_ASCII=1 for the + | - > fallback')}`);
+  return 0;
+}
+
+function tokenharborCli() {
+  const p = path.join(HOME, '.tokenharbor', 'bin', 'tokenharbor');
+  return fs.existsSync(p) ? p : null;
+}
+
+/** Shred backups that the CLI just wrote and that still hold an old key. */
+function scrubBackups() {
+  let n = 0;
+  const cur = currentKey();
+  for (const f of targetFiles({ history: false })) {
+    if (!/\.th-backup|\.bak\.\d+$|\.bak$/.test(f)) continue;
+    if (!existingKeysIn(f).some((k) => k !== cur)) continue;
+    if (shred(f)) n++;
+  }
+  return n;
+}
+
+async function cmdConnect(ids, flags) {
+  const cur = currentKey();
+  if (!cur) throw new UserError('no key installed — run: t setup');
+  head('link tools', mask(cur));
+  await requireWorkingKey(flags, 'linking tools');
+
+  const list = await agentList();
+  let targets;
+  if (ids && ids.length) {
+    const unknown = ids.filter((id) => !list.some((a) => a.id === id));
+    if (unknown.length) throw new UserError(`unknown agent(s): ${unknown.join(', ')}`);
+    targets = ids;
+  } else {
+    targets = list.filter((a) => a.detected).map((a) => a.id);
+  }
+  if (!targets.length) throw new UserError('no AI tools found — install one, or name it: t connect codex');
+
+  console.log(`  ${dim(`linking ${targets.length} tool(s)…`)}`);
+
+  // Agents the official connector does not know yet are written here.
+  const nativeIds = targets.filter((id) => NATIVE_AGENTS[id]);
+  const cliIds = targets.filter((id) => !NATIVE_AGENTS[id]);
+  const applied = [];
+  for (const id of nativeIds) {
+    const entry = list.find((a) => a.id === id);
+    if (!entry || (!entry.detected && !entry.linked)) {
+      warn(`${id} is not installed — skipped`);
+      continue;
+    }
+    const file = nativeApply(id, cur);
+    if (file) {
+      applied.push(id);
+      info(`linked ${id} → ${file.replace(HOME, '~')}`);
+    }
+  }
+  rememberConnected(applied);
+
+  if (cliIds.length) {
+    const cli = tokenharborCli();
+    if (!cli) throw new UserError('the tokenharbor CLI is missing — reinstall with: curl -fsSL https://tokenharbor.ai/connect.sh | sh');
+
+    try {
+      // Capture the CLI's own output: it prints a wall of per-agent "Try it"
+      // lines, and this tool shows one completion screen instead. On failure that
+      // output is the best clue there is, so print it then.
+      execFileSync(cli, ['connect', ...cliIds, '--yes', '--env-all'], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        encoding: 'utf8',
+        env: { ...process.env, TOKENHARBOR_API_KEY: cur },
+      });
+    } catch (e) {
+      const detail = `${e.stdout || ''}${e.stderr || ''}`.trim();
+      if (detail) for (const line of detail.split('\n')) console.log(dim(`  ${line}`));
+      throw new UserError(`tokenharbor connect failed (${e.status ?? e.message}) — nothing else was changed`);
+    }
+  }
+
+  const shredded = scrubBackups();
+  if (shredded) info(`removed ${shredded} backup file(s) the linker left behind`);
+
+  const after = await agentList();
+  return after.filter((a) => targets.includes(a.id));
+}
+
+/**
+ * The whole first run in one pass: check the key, install it, wire every tool
+ * that is installed, offer to reload them. Safe to re-run — it never re-asks
+ * for a key that is already working.
+ */
+async function cmdSetup(keyArg, flags = {}) {
+  head('setup', 'key → tools → restart');
+  const installed = currentKey();
+  let key = keyArg || (flags.fresh ? null : installed);
+
+  if (!key) {
+    key = await askKey('Paste your Token Harbor key');
+    if (!key) {
+      info('cancelled — nothing was changed');
+      return;
+    }
+  }
+
+  console.log('');
+  console.log(`  ${dim(`checking ${mask(key)} — nothing is written until it passes`)}`);
+  const pre = await preflight(key);
+  printSteps(pre.steps);
+  console.log('');
+  if (!pre.ok) throw new UserError('that key failed the checks — nothing was changed');
+
+  if (key === installed) {
+    info('key already installed — refreshing the tool configs');
+  } else {
+    await writeKeyFiles(key, flags, installed);
+    ensureActiveInWallet();
+  }
+
+  if (flags.dryRun) {
+    console.log('');
+    info('nothing changed (--dry-run) — no tool was linked or restarted');
+    return;
+  }
+
+  const linked = await cmdConnect([], { verified: true });
+  console.log('');
+  await cmdRestart({});
+  linkedDoneScreen(linked, 'setup complete');
+}
+
+async function cmdModels(flags) {
+  const cur = currentKey();
+  if (!cur) throw new UserError('no key installed');
+  const v = await verifyKey(cur);
+  if (!v.ok) throw new UserError(`the key was rejected (${v.code || v.status})`);
+  const free = v.ids.filter((id) => id.endsWith(':free'));
+  const paid = v.ids.filter((id) => !id.endsWith(':free'));
+  if (flags.json) {
+    console.log(JSON.stringify({ free, paid, total: v.ids.length }, null, 2));
+    return;
+  }
+  head('models', `${v.ids.length} available`);
+  group(`free · ${free.length}`);
+  if (!free.length) console.log(`  ${dim('none on this key')}`);
+  for (const id of free) console.log(`  ${green(G.dot)} ${id}`);
+  group(`paid · ${paid.length}`);
+  const shown = flags.all ? paid : paid.slice(0, 20);
+  for (const id of shown) console.log(`  ${dim(G.idle)} ${id}`);
+  if (paid.length > shown.length) console.log(`  ${dim(`${paid.length - shown.length} more — t models --all`)}`);
+}
+
+let BIN_ID_MAP = null;
+function binMap() {
+  if (!BIN_ID_MAP) {
+    BIN_ID_MAP = new Map();
+    for (const [id, names] of Object.entries(AGENT_BINS)) for (const n of names) BIN_ID_MAP.set(n, id);
+  }
+  return BIN_ID_MAP;
+}
+
+/**
+ * Which known tool a `ps` argv line belongs to. The first two tokens are
+ * checked, so `opencode`, `/usr/bin/opencode serve` and `node …/opencode` are
+ * all recognised — and a plain `node foo.mjs` is not.
+ */
+function binId(args) {
+  for (const tok of String(args).trim().split(/\s+/).slice(0, 2)) {
+    const id = binMap().get(path.basename(tok));
+    if (id) return id;
+  }
+  return null;
+}
+
+function ancestors() {
+  const set = new Set([process.pid]);
+  let pid = process.pid;
+  for (let i = 0; i < 32; i++) {
+    try {
+      const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+      const ppid = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1]);
+      if (!ppid || ppid === pid) break;
+      set.add(ppid);
+      pid = ppid;
+    } catch {
+      break;
+    }
+  }
+  return set;
+}
+
+function runningAgents() {
+  const skip = ancestors();
+  let out = [];
+  try {
+    const ps = execFileSync('ps', ['-eo', 'pid,args'], { encoding: 'utf8' });
+    for (const line of ps.split('\n').slice(1)) {
+      const m = line.trim().match(/^(\d+)\s+(.*)$/);
+      if (!m) continue;
+      const pid = Number(m[1]);
+      if (skip.has(pid)) continue;
+      const id = binId(m[2]);
+      if (id) out.push({ id, pid, args: m[2].slice(0, 80) });
+    }
+  } catch {}
+  return out;
+}
+
+async function cmdRestart(flags = {}) {
+  const running = runningAgents();
+  head('restart tools');
+  if (!running.length) {
+    console.log('');
+    info('nothing is running — your tools will read the key the next time they start');
+    return 0;
+  }
+  console.log('');
+  for (const r of running) console.log(`  ${bold(r.id)} ${dim(`(pid ${r.pid})`)}`);
+  console.log('');
+  if (!flags.yes) {
+    const what = running.length === 1 ? 'it' : 'them';
+    process.stdout.write(`  Stop ${what} so the next launch reads the key? ${dim('[y/N]')} `);
+    if (!(await confirm())) {
+      info('left running — restart them yourself when convenient');
+      return 0;
+    }
+  }
+  let n = 0;
+  const stopped = [];
+  for (const r of running) {
+    if (stopProcess(r.pid)) {
+      n++;
+      stopped.push(r.id);
+    } else {
+      warn(`could not stop ${r.id} (pid ${r.pid})`);
+    }
+  }
+  ok(`stopped ${n} — open your tool again to pick up the key`);
+  return { count: n, stopped };
+}
+
+// ---------------------------------------------------------------- my keys UI
+
+/** One network call: what is left on a key, and when it resets. */
+async function quotaOf(key) {
+  const p = await gatewayProbe(key, 'deepseek-v4.1-flash:free', 15_000);
+  if (!p.ok) return { ok: false, left: null, used: null, plan: null, resets: null, code: p.code || p.status };
+  const used = Number(p.usedPct);
+  const finite = Number.isFinite(used);
+  return {
+    ok: true,
+    used: finite ? used : null,
+    left: finite ? Math.max(0, 100 - used) : null,
+    plan: p.plan || null,
+    resets: p.resets || null,
+  };
+}
+
+/** Every key's quota, fetched in parallel — one request per key, no cache. */
+async function fetchQuotas(entries) {
+  const out = new Map();
+  await Promise.all(
+    entries.map(async (e) => {
+      out.set(e.key, await quotaOf(e.key));
+    })
+  );
+  walletRecordQuotas(out);
+  return out;
+}
+
+/** active first, then stored in insertion order, then exhausted last. */
+function sortWallet(entries, quotas, cur) {
+  const rank = (e) => {
+    if (e.key === cur) return 0;
+    const q = quotas.get(e.key);
+    return q && q.left !== null && q.left <= 0 ? 2 : 1;
+  };
+  return entries.slice().sort((a, b) => rank(a) - rank(b));
+}
+
+const RESERVED_LETTERS = new Set(['q', 'r']);
+function assignLetters(entries) {
+  const map = new Map();
+  let code = 97;
+  for (const e of entries) {
+    while (code <= 122 && RESERVED_LETTERS.has(String.fromCharCode(code))) code++;
+    if (code > 122) break;
+    map.set(String.fromCharCode(code), e);
+    code++;
+  }
+  return map;
+}
+
+function keyState(e, q, cur) {
+  if (e.key === cur) return { mark: green(G.dot), word: 'active' };
+  if (q && q.left !== null && q.left <= 0) return { mark: red(G.no), word: 'exhausted' };
+  return { mark: yellow(G.ring), word: 'stored' };
+}
+
+function resetCell(q) {
+  if (!q || !q.resets) return '—';
+  const d = daysUntil(q.resets);
+  return `${d === null ? '—' : `${d}d`} · ${fmtDate(q.resets)}`;
+}
+
+function renderKeys(entries, quotas, letters, cur) {
+  panel('Token Harbor · my keys');
+  console.log('');
+  const tight = W < 60;
+  for (const [letter, e] of letters) {
+    const q = quotas.get(e.key) || {};
+    const { mark } = keyState(e, q, cur);
+    const left = q.left;
+    const exhausted = left !== null && left <= 0;
+    const name = tight ? `…${e.key.slice(-4)}` : shortMask(e.key);
+    const nick = e.label && !tight ? ` (${e.label.length > 12 ? `${e.label.slice(0, 11)}…` : e.label})` : '';
+    const pct = left === null ? (q.ok === false ? 'no answer' : '—') : `${left}% left`;
+    const paint = quotaTone(left === null ? 100 : left, q.used);
+    const low = Number.isFinite(q.used) && q.used >= 95 && left > 0 ? dim(' · low') : '';
+    const tail = !tight && q.resets ? `  ${dim(resetCell(q))}` : '';
+    console.log(
+      `  ${accent(letter)}  ${mark} ${pad(name + (nick ? dim(nick) : ''), tight ? 8 : 20)}  ` +
+        `${quotaBar(left === null ? 0 : left, tight ? 8 : 20, q.used)}  ${pad(paint(pct) + low, 12)}${tail}` +
+        `${exhausted ? `  ${red(G.no)}` : ''}`
+    );
+  }
+  if (entries.length <= 1) {
+    console.log('');
+    console.log(`  ${dim('+ add your first backup key')}`);
+  }
+
+  rule();
+  console.log(`  ${dim('pick a letter to act on a key, or:')}`);
+  console.log(`  ${accent('+')}  ${pad('add', 12)} ${accent('r')}  ${pad('refresh all', 12)} ${accent('q')}  back`);
+  console.log('');
+  console.log(`   ${green(G.dot)} active    ${yellow(G.ring)} stored    ${red(G.no)} exhausted`);
+}
+
+function printKeysPlain(entries, quotas, cur) {
+  console.log('');
+  console.log('  Token Harbor · my keys');
+  console.log('');
+  for (const e of entries) {
+    const q = quotas.get(e.key) || {};
+    const { word } = keyState(e, q, cur);
+    const left = q.left === null ? '  ?' : String(q.left).padStart(3);
+    console.log(`  ${word.padEnd(9)} ${shortMask(e.key)}${e.label ? ` (${e.label})` : ''}  ${left}% left  ${resetCell(q)}`);
+  }
+  if (!entries.length) console.log('  none');
+  console.log('');
+}
+
+function renderKey(entry, q, v, cur) {
+  const { mark, word } = keyState(entry, q, cur);
+  panel(shortMask(entry.key), `${mark} ${dim(word)}`);
+  console.log('');
+  const left = q.left;
+  const paint = quotaTone(left === null ? 100 : left, q.used);
+  console.log(`   ${quotaBar(left === null ? 0 : left, 20, q.used)}   ${paint(left === null ? '—' : `${left}% left`)}`);
+  const d = q.resets ? daysUntil(q.resets) : null;
+  console.log(`   ${dim(`resets ${q.resets ? String(q.resets).slice(0, 10) : '—'}${d === null ? '' : ` (in ${d} ${d === 1 ? 'day' : 'days'})`}`)}`);
+  const free = v.ok ? v.ids.filter((id) => id.endsWith(':free')).length : null;
+  console.log(`   ${dim(`plan ${q.plan || '—'} · ${v.ok ? `${v.count} models` : 'models unavailable'}${free === null ? '' : ` · ${free} free routes`}`)}`);
+  if (entry.label) console.log(`   ${dim(`nickname ${entry.label}`)}`);
+  console.log(`   ${dim(`id ${entry.id}`)}`);
+
+  rule();
+  console.log('');
+  console.log(`  ${accent('s')}   ${pad('switch to this key', 24)} ${dim('(old key goes to wallet)')}`);
+  console.log(`  ${accent('n')}   ${pad('rename', 24)} ${dim('(optional nickname)')}`);
+  console.log(`  ${accent('d')}   ${pad('remove from wallet', 24)} ${dim('(file untouched)')}`);
+  console.log(`  ${accent('f')}   ${pad('forget & purge', 24)} ${dim('(security: erase everywhere)')}`);
+  console.log(`  ${accent('q')}   back`);
+}
+
+/** The diff, inside a progressive step (every line behind the │ gutter). */
+function renderDiffInto(plan, max = 3) {
+  const room = Math.max(16, IN - (STEP.indent + STEP_DROP));
+  const cut = (s, w = room) => {
+    if (len(s) <= w) return s;
+    return `${s.slice(0, Math.max(1, w - 1)).replace(/…$/, '')}…`;
+  };
+  if (!plan.length) {
+    stepLine(dim('every file already carries this key'));
+    return;
+  }
+  for (const { file, before, after } of plan.slice(0, max)) {
+    stepLine(bold(cut(file.replace(HOME, '~'))));
+    stepLine(dim((UNI ? '─' : '-').repeat(Math.min(room, 40))));
+    let shown = 0;
+    for (const op of diffLines(before, after)) {
+      if (op.t === ' ') continue;
+      const paint = op.t === '-' ? red : green;
+      stepLine(paint(cut(`${op.t}  ${maskKeys(op.s)}`)));
+      if (++shown >= 6) {
+        stepLine(dim('…'));
+        break;
+      }
+    }
+  }
+  if (plan.length > max) stepLine(dim(`… (${plan.length - max} more file(s))`));
+}
+
+/**
+ * Put a wallet key in charge. Progressive: one step at a time, no preview of
+ * what comes next. The old key is erased from disk but stays in the wallet.
+ */
+async function switchFlow(entry, quotas = new Map()) {
+  const old = currentKey();
+  if (entry.key === old) {
+    await hold('info', 'that key is already active');
+    return 'back';
+  }
+
+  // make sure the key we are leaving is registered, so the wallet keeps it
+  ensureActiveInWallet();
+
+  // [1] does the new key work?
+  stepHead(1, 'checking the new key');
+  const pre = await preflight(entry.key);
+  for (const s of pre.steps) {
+    if (s.label === 'not already installed') continue;
+    stepLine(`${s.ok ? green(G.ok) : red(G.no)} ${s.label}${s.detail ? `  ${dim(s.detail)}` : ''}`);
+  }
+  stepGap();
+  if (!pre.ok) {
+    await hold('error', 'that key failed the checks — nothing was changed');
+    return 'back';
+  }
+
+  // [2] what will be written
+  stepHead(2, 'preview changes');
+  const plan = keyWritePlan(entry.key, old);
+  renderDiffInto(plan, 3);
+  stepGap();
+  process.stdout.write(stepPrompt(`Write ${plan.length} file(s)? ${dim('[Y/n]')}`));
+  const answer = await readLine('');
+  const go = answer !== null && (answer.trim() === '' || /^y/i.test(answer.trim()));
+  if (!go) {
+    await hold('warn', 'cancelled — nothing was changed');
+    return 'back';
+  }
+  stepGap();
+
+  // [3] anything holding these files open?
+  stepHead(3, 'checking running agents');
+  const q = await quiesceTools({}, { gutter: true });
+  stepGap();
+
+  // [4] write, then erase the old key everywhere
+  stepHead(4, 'writing configs + erasing the old key from every location');
+  const touched = applyKeyWrites(plan);
+  stepLine(`${green(G.ok)} wrote ${touched} file(s)`);
+  if (q.stopped.length) stepLine(`${green(G.ok)} stopped ${q.stopped.join(' · ')}`);
+  stepLine(dim('erasing old key from files, logs, history, opencode.db…'));
+  const keep = [...expectedKeys(entry.key)].filter((k) => k !== old);
+  const r = scrubOnDisk({ inv: buildInventory(), keep, forget: [old], refillKey: entry.key, flags: {}, quiet: true });
+  stepLine(`${green(G.ok)} ${r.redacted} files redacted · ${r.shredded} backups shredded · ${r.dbRows} db rows cleaned`);
+  if (r.dbSkipped) stepLine(`${yellow('!')} database skipped — opencode is still running`);
+  stepLine(`${green(G.ok)} old key kept in wallet as ${shortMask(old)}`);
+  stepGap();
+
+  // [5] bring the tools back if we stopped them
+  if (q.stopped.length) {
+    stepHead(5, `restart ${q.stopped.join(' · ')}`);
+    process.stdout.write(stepPrompt(`Restart now? ${dim('[y/N]')}`));
+    if (await confirm()) relaunchTools(q.stopped);
+    stepGap();
+  }
+
+  const used = Number(pre.probe?.usedPct);
+  const left = Number.isFinite(used) ? Math.max(0, 100 - used) : null;
+  walletUpsert(entry.key, {
+    last_used_pct: Number.isFinite(used) ? used : null,
+    last_reset: pre.probe?.resets || null,
+    last_checked: isoMin(),
+  });
+  quotas.set(entry.key, {
+    ok: true,
+    used: Number.isFinite(used) ? used : null,
+    left,
+    plan: pre.probe?.plan || null,
+    resets: pre.probe?.resets || null,
+  });
+
+  console.log('');
+  doneScreen({
+    title: 'switch complete',
+    summary: `${shortMask(entry.key)} is now active${left === null ? '' : ` · ${left}% left`}`,
+    body: ['', `${dim('previous key')} ${shortMask(old)} ${dim('· kept in the wallet')}`],
+    next: 'open a NEW terminal so your tools pick it up',
+    hints: [
+      ['t keys', 'the wallet: switch, add, remove, quotas'],
+      ['t status', 'health, allowance, free routes'],
+    ],
+  });
+  await offerSessionClose();
+  return 'switch';
+}
+
+/** Paste → check → nickname → add. [3] only appears once [2] passes. */
+async function addFlow() {
+  for (;;) {
+    stepHead(1, 'paste the key');
+    process.stdout.write(stepPrompt('key'));
+    const line = await readLine('');
+    if (line === null) return null;
+    const key = line.trim();
+    if (!key) {
+      await hold('info', 'cancelled — nothing was added');
+      return null;
+    }
+    if (!/^thk_[a-z]+_[A-Za-z0-9_-]{20,}$/.test(key)) {
+      await hold('warn', 'that does not look like a Token Harbor key (thk_live_…)');
+      continue;
+    }
+    if (readWallet().some((e) => e.key === key)) {
+      await hold('info', 'that key is already in the wallet');
+      return null;
+    }
+    stepGap();
+
+    stepHead(2, 'checking the key');
+    const pre = await preflight(key);
+    if (!pre.ok) {
+      const bad = pre.steps.find((s) => !s.ok);
+      stepLine(`${red(G.no)} ${bad ? `${bad.label}${bad.detail ? `  ${dim(bad.detail)}` : ''}` : 'rejected by the gateway'}`);
+      stepLine(dim('nothing was added'));
+      stepGap();
+      await holdPrompt();
+      process.stdout.write(`  Try another key? ${dim('[y/N]')} ${accent(G.arrow)} `);
+      if (!(await confirm())) return null;
+      continue;
+    }
+    const free = pre.ids ? pre.ids.filter((id) => id.endsWith(':free')).length : 0;
+    stepLine(`${green(G.ok)} accepted · ${pre.ids ? pre.ids.length : '?'} models · ${free} free route${free === 1 ? '' : 's'}`);
+    stepLine(`${green(G.ok)} plan ${pre.probe?.plan || '?'}${Number.isFinite(Number(pre.probe?.usedPct)) ? ` · ${Math.max(0, 100 - Number(pre.probe.usedPct))}% left` : ''}`);
+    stepGap();
+
+    stepHead(3, 'nickname (optional, Enter to skip)');
+    process.stdout.write(stepPrompt('nickname'));
+    const nick = await readLine('');
+    stepGap();
+
+    const used = Number(pre.probe?.usedPct);
+    const entries = walletUpsert(key, {
+      label: nick && nick.trim() ? nick.trim() : null,
+      last_used_pct: Number.isFinite(used) ? used : null,
+      last_reset: pre.probe?.resets || null,
+      last_checked: isoMin(),
+    });
+    const entry = entries.find((e) => e.key === key);
+    const quota = {
+      ok: true,
+      used: Number.isFinite(used) ? used : null,
+      left: Number.isFinite(used) ? Math.max(0, 100 - used) : null,
+      plan: pre.probe?.plan || null,
+      resets: pre.probe?.resets || null,
+    };
+
+    stepHead(4, 'switch to it now?');
+    process.stdout.write(stepPrompt(dim('[y/N]')));
+    if (await confirm()) {
+      stepGap();
+      await switchFlow(entry, new Map([[key, quota]]));
+      return entry;
+    }
+    stepGap();
+    doneScreen({
+      title: 'added to the wallet',
+      summary: `${shortMask(key)} added · not activated`,
+      body: nick && nick.trim() ? ['', `${dim('nickname')} ${nick.trim()}`] : [],
+      next: 'switch to it whenever you like',
+      hints: [
+        ['t keys', 'the wallet: switch, add, remove, quotas'],
+        ['t add', 'add another key'],
+      ],
+    });
+    return { entry, quota };
+  }
+}
+
+/** Erase a stored key everywhere, then drop it from the wallet. */
+async function forgetFlow(entry) {
+  const cur = currentKey();
+  if (entry.key === cur) {
+    console.log('');
+    fail('cannot forget the active key');
+    next('switch to another key first, then forget this one');
+    await holdPrompt();
+    return 'active';
+  }
+  console.log('');
+  process.stdout.write(`  Permanently erase ${shortMask(entry.key)} from this machine? ${dim('[y/N]')} ${accent(G.arrow)} `);
+  if (!(await confirm())) {
+    await hold('warn', 'cancelled — nothing changed');
+    return 'back';
+  }
+
+  const q = await quiesceTools({});
+  const keep = [...expectedKeys(cur)].filter((k) => k !== entry.key);
+  const r = scrubOnDisk({ inv: buildInventory(), keep, forget: [entry.key], refillKey: cur, flags: {} });
+  walletDrop(entry.key);
+
+  console.log('');
+  ok(`${shortMask(entry.key)} erased · ${r.redacted} files redacted · ${r.shredded} backups shredded · ${r.dbRows} db rows cleaned`);
+  await hold('ok', 'removed from the wallet');
+  if (q.stopped.length) {
+    process.stdout.write(`  Start ${q.stopped.join(' · ')} again? ${dim('[y/N]')} `);
+    if (await confirm()) relaunchTools(q.stopped);
+  }
+  await offerSessionClose();
+  return 'forget';
+}
+
+async function keyScreen(entry, quotas) {
+  let current = entry;
+  const q = quotas.get(current.key) || {};
+  const v = await verifyKey(current.key);
+  for (;;) {
+    const cur = currentKey();
+    renderKey(current, q, v, cur);
+    const line = await readLine(`  ${accent(G.arrow)} `);
+    if (line === null) return 'back';
+    const choice = line.trim().toLowerCase();
+    if (!choice) continue;
+    if (['q', 'back', '0'].includes(choice)) return 'back';
+
+    if (choice === 's') {
+      if (current.key === cur) {
+        await hold('info', 'that key is already active');
+        continue;
+      }
+      return await switchFlow(current, quotas);
+    }
+
+    if (choice === 'n') {
+      process.stdout.write(`  nickname ${dim('(Enter clears it)')} ${accent(G.arrow)} `);
+      const nick = await readLine('');
+      if (nick === null) continue;
+      walletUpsert(current.key, { label: nick.trim() ? nick.trim() : null });
+      current = readWallet().find((e) => e.key === current.key) || current;
+      await hold('ok', current.label ? `nickname set to "${current.label}"` : 'nickname cleared');
+      continue;
+    }
+
+    if (choice === 'd') {
+      if (current.key === cur) {
+        console.log('');
+        fail('cannot remove the active key from the wallet');
+        next('switch to another key first, then remove this one');
+        await holdPrompt();
+        continue;
+      }
+      walletDrop(current.key);
+      await hold('ok', `${shortMask(current.key)} removed from the wallet — the key itself is untouched`);
+      return 'remove';
+    }
+
+    if (choice === 'f') {
+      const r = await forgetFlow(current);
+      if (r === 'forget') return 'forget';
+      continue;
+    }
+
+    await hold('warn', `no option "${choice}" — s, n, d, f or q`);
+  }
+}
+
+async function keysScreen() {
+  ensureActiveInWallet();
+
+  // non-interactive output: a plain list, no boxes, no prompts
+  if (!OUT_TTY) {
+    const entries = sortWallet(readWallet(), new Map(), currentKey());
+    const quotas = await fetchQuotas(entries);
+    printKeysPlain(sortWallet(readWallet(), quotas, currentKey()), quotas, currentKey());
+    return;
+  }
+
+  let quotas = null;
+  for (;;) {
+    const cur = currentKey();
+    if (!quotas) quotas = await fetchQuotas(readWallet());
+    const entries = sortWallet(readWallet(), quotas, cur);
+    const letters = assignLetters(entries);
+    renderKeys(entries, quotas, letters, cur);
+
+    const line = await readLine(`  ${accent(G.arrow)} `);
+    if (line === null) return;
+    const choice = line.trim().toLowerCase();
+    if (!choice) continue;
+    if (['q', 'back', '0'].includes(choice)) return;
+    if (choice === 'r') {
+      quotas = null;
+      continue;
+    }
+    if (choice === '+') {
+      const added = await addFlow();
+      if (added && added.quota) quotas.set(added.entry.key, added.quota);
+      continue;
+    }
+    const entry = letters.get(choice);
+    if (!entry) {
+      await hold('warn', `no key on "${choice}" — pick a letter, +, r or q`);
+      continue;
+    }
+    const action = await keyScreen(entry, quotas);
+    if (action === 'remove' || action === 'forget') quotas.delete(entry.key);
+  }
+}
+
+/** One probe on menu open: keeps the wallet's numbers fresh and spots a renewal. */
+async function refreshActiveForMenu() {
+  const cur = currentKey();
+  if (!cur) return '';
+  const e = readWallet().find((x) => x.key === cur);
+  const prevPct = e && Number.isFinite(e.last_used_pct) ? e.last_used_pct : null;
+  const prevReset = e && e.last_reset ? Date.parse(e.last_reset) : NaN;
+  const p = await gatewayProbe(cur, 'deepseek-v4.1-flash:free', 6000);
+  if (!p.ok) return '';
+  const used = Number(p.usedPct);
+  if (!Number.isFinite(used)) return '';
+  let notice = '';
+  if (prevPct !== null && prevPct >= 95 && used < 5 && Number.isFinite(prevReset) && Date.now() > prevReset) {
+    notice = `renewed: ${Math.max(0, 100 - used)}% left (was ${prevPct}% · reset ${fmtDate(e.last_reset)})`;
+  }
+  walletUpsert(cur, { last_used_pct: used, last_reset: p.resets || null, last_checked: isoMin() });
+  return notice;
+}
+
+// --------------------------------------------------------------------- menu
+
+const MENU = [
+  ['1', 'Set up this machine', 'key → verify → install → link tools'],
+  ['2', 'Status & models', 'health, allowance, what it unlocks'],
+  ['3', 'My keys', 'switch, add, remove, quotas'],
+  ['4', 'Link & restart tools', 'wire the key in, then reload'],
+  ['5', 'Clean up', 'purge stale keys, verify'],
+  ['6', 'Doctor', 'check every link in the chain'],
+];
+
+let MENU_NOTICE = '';
+
+function renderMenu() {
+  const k = currentKey();
+  head('key manager', k ? tag(k) : red('no key yet — start with 1'));
+  if (MENU_NOTICE) console.log(`  ${green(G.ok)} ${dim(MENU_NOTICE)}`);
+  console.log('');
+  for (const [n, label, hint] of MENU) {
+    console.log(`  ${accent(bold(n))}  ${pad(txt(label), 22)} ${dim(txt(hint))}`);
+  }
+  console.log('');
+  console.log(`  ${accent(bold('h'))}  ${pad('Help', 22)} ${dim('every command, one page')}`);
+  console.log(`  ${accent(bold('q'))}  Quit`);
+}
+
+/** Give the output room to breathe before the menu redraws over it. */
+async function pause() {
+  if (!TTY) return;
+  process.stdout.write(`\n  ${dim('press Enter to return')} `);
+  await readLine('');
+}
+
+/**
+ * A short message inside a nested screen must not flash past — the previous
+ * screen snaps back before it can be read. Print it, then wait for Enter.
+ */
+async function holdPrompt() {
+  if (!OUT_TTY) return; // piped output: plain text, never block on input
+  console.log('');
+  process.stdout.write(`  ${dim('press Enter to continue')} ${accent(G.arrow)} `);
+  await readLine('');
+}
+
+async function hold(kind, message) {
+  if (message) {
+    if (kind === 'error') fail(message);
+    else if (kind === 'warn') warn(message);
+    else if (kind === 'ok') ok(message);
+    else info(message);
+  }
+  await holdPrompt();
+}
+
+async function runRotate(key, flags) {
+  const r = await cmdSet([], key, flags);
+  if (!r.changed || flags.dryRun) return 0;
+  console.log('');
+  await cmdPurge([], { ...flags, oldKey: r.old, forget: r.old ? [r.old] : [] });
+  if (r.old) walletDrop(r.old);
+  console.log('');
+  const code = await cmdVerify();
+  await offerSessionClose();
+  return code;
+}
+
+async function askKey(title) {
+  if (title) {
+    console.log('');
+    console.log('  ' + bold(title));
+  }
+  for (;;) {
+    const line = await readLine(`  ${dim('paste key')} ${accent(G.arrow)} `);
+    if (line === null) return null;
+    const key = line.trim();
+    if (!key) return null;
+    if (!/^thk_[a-z]+_[A-Za-z0-9_-]{20,}$/.test(key)) {
+      warn('that is not a Token Harbor key (they start with thk_live_) — try again');
+      continue;
+    }
+    return key;
+  }
+}
+
+/** Replace the installed key: verify, swap, and by default erase the old one. */
+async function replaceFlow() {
+  const key = await askKey('Replace key');
+  if (!key) {
+    info('cancelled — nothing changed');
+    return;
+  }
+  if (key === currentKey()) {
+    info('that is already the installed key — nothing to do');
+    return;
+  }
+  process.stdout.write(`  erase the old key from logs and history too? ${dim('[Y/n]')} `);
+  const answer = await readLine('');
+  const erase = answer !== null && (answer.trim() === '' || /^y/i.test(answer.trim()));
+  if (erase) await runRotate(key, { keys: [], yes: true });
+  else await cmdSet([], key, { keys: [], yes: true });
+}
+
+/**
+ * Single-letter shortcuts. They are NOT the command list — the dispatcher is —
+ * and they only apply when the dispatcher does not recognise the word, so a
+ * future subcommand can never be shadowed by one of these.
+ */
+const MENU_ALIASES = {
+  s: 'status',
+  m: 'models',
+  k: 'keys',
+  c: 'purge',
+  v: 'verify',
+  a: 'audit',
+  d: 'doctor',
+  l: 'connect',
+  r: 'restart',
+};
+
+/** Menu numbers map to the same commands the CLI uses. */
+const MENU_ITEM = { '1': 'setup', '2': 'status', '3': 'keys', '6': 'doctor' };
+
+function unknownInput(cmd) {
+  console.log(`  ${yellow('!')} unknown "${cmd}"`);
+  console.log(`    ${dim(G.idle)} pick a number 1-6, or type a command (try ${accent('help')} for the list)`);
+  console.log(`    ${dim(G.idle)} q to quit`);
+}
+
+/**
+ * Run a menu item. 4 and 5 are pairs of commands, so they are spelled out here;
+ * everything else goes through the same dispatcher the CLI uses.
+ */
+async function runMenuItem(n) {
+  if (n === '4') {
+    const linked = await cmdConnect([], {});
+    console.log('');
+    await cmdRestart({});
+    linkedDoneScreen(linked, 'agents linked');
+    return 0;
+  }
+  if (n === '5') {
+    await cmdPurge([], { keys: [], yes: false });
+    console.log('');
+    return cmdVerify();
+  }
+  return dispatch(MENU_ITEM[n], [], parseArgs([]).flags);
+}
+
+async function menu() {
+  // one probe: keeps the wallet's numbers current and spots a renewal
+  MENU_NOTICE = await refreshActiveForMenu();
+  for (;;) {
+    renderMenu();
+    const line = await readLine(`  ${accent(G.arrow)} `);
+    if (!TTY) process.stdout.write('\n');
+    // null means the stream really ended (Ctrl-D) — the one non-keypress exit.
+    if (line === null) return;
+
+    // One parse for everything: numbers, letters, names, and `t name args`.
+    const parts = line.trim().split(/\s+/).filter(Boolean);
+    if (parts[0] === 't' || parts[0] === 'th-key') parts.shift();
+    if (!parts.length) continue; // empty Enter redraws the menu
+
+    const word = parts[0];
+    const rest = parts.slice(1);
+    if (['q', 'Q', 'quit', 'exit', '0'].includes(word)) return;
+
+    let acted = true;
+    try {
+      if (/^[1-6]$/.test(word)) {
+        await runMenuItem(word);
+      } else if (word === 'h' || word === '?') {
+        helpShort();
+      } else {
+        // The dispatcher is the only list of commands this tool has. Whatever
+        // `t <cmd>` accepts from the shell is accepted here, so a subcommand
+        // added tomorrow works in the menu with no change to this file.
+        const parsed = parseArgs(rest);
+        if ((await dispatch(word, parsed.rest, parsed.flags)) === UNKNOWN) {
+          // A shortcut only applies when nothing in the dispatcher claimed the word.
+          const alias = MENU_ALIASES[word.toLowerCase()];
+          if (alias) await dispatch(alias, parsed.rest, parsed.flags);
+          else {
+            unknownInput(parts.join(' '));
+            acted = false;
+          }
+        }
+      }
+    } catch (e) {
+      if (e instanceof UserError) fail(e.message);
+      else throw e;
+    }
+    if (acted) await pause();
+  }
+}
+
+// ----------------------------------------------------------------------- main
+
+function parseArgs(argv) {
+  const flags = { yes: false, dryRun: false, connect: false, keepOld: false, keys: [], json: false };
+  const rest = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--yes' || a === '-y') flags.yes = true;
+    else if (a === '--dry-run') flags.dryRun = true;
+    else if (a === '--connect') flags.connect = true;
+    else if (a === '--keep-old') flags.keepOld = true;
+    else if (a === '--no-history') flags.noHistory = true;
+    else if (a === '--no-sqlite') flags.noSqlite = true;
+    else if (a === '--keep-backups') flags.keepBackups = true;
+    else if (a === '--no-refill') flags.noRefill = true;
+    else if (a === '--json') flags.json = true;
+    else if (a === '--all') flags.all = true;
+    else if (a === '--fresh') flags.fresh = true;
+    else if (a === '--force') flags.force = true;
+    else if (a === '--key') flags.keys.push(argv[++i]);
+    else if (a.startsWith('-')) throw new UserError(`unknown flag ${a}`);
+    else rest.push(a);
+  }
+  return { flags, rest };
+}
+
+/** The page the menu sends you to: names, not a wall of flags. */
+function helpShort() {
+  head('key manager', 'the menu is all you need');
+  console.log('');
+  console.log(`  ${pad(accent('t'), 4)}  ${dim('open the menu')}   ${dim(`${G.back} this is all you need`)}`);
+  console.log(`  ${pad(accent('h'), 4)}  ${dim('this page')}`);
+  console.log(`  ${pad(accent('q'), 4)}  ${dim('quit')}`);
+  group('inside the menu');
+  for (const [n, label, hint] of MENU) console.log(`  ${pad(accent(n), 4)}  ${pad(txt(label), 22)} ${dim(txt(hint))}`);
+  console.log('');
+  console.log(`  ${dim('or type a command directly — with or without the leading')} ${accent('t')}${dim(':')}`);
+  console.log(`  ${dim('status · keys · doctor · purge · verify · agents …')}`);
+  console.log('');
+  console.log(`  ${dim('for scripts & advanced users')}  ${accent('t help --all')}`);
+}
+
+/** Every direct subcommand — the long tail, for scripts. */
+function usage(all = false) {
+  if (!all) return helpShort();
+  head('key manager', 'every command');
+  const rows = [
+    ['the menu', [
+      ['t', 'open the menu — just pick a number'],
+      ['t setup [KEY]', 'the whole first run in one pass'],
+      ['t doctor', 'check every link in the chain'],
+    ]],
+    ['everyday', [
+      ['t status [--json]', 'health, allowance, free routes'],
+      ['t keys', 'the wallet: switch, add, remove, quotas'],
+      ['t models [--all]', 'what the key can use'],
+      ['t usage [--json]', 'allowance numbers only'],
+    ]],
+    ['tools', [
+      ['t agents [--all] [--json]', 'what is installed and linked'],
+      ['t connect [id…]', 'wire the key into every tool'],
+      ['t restart', 'stop running tools so they reload'],
+      ['t test-glyphs', 'check your terminal renders every glyph'],
+    ]],
+    ['keys', [
+      ['t check <KEY>', 'test a key, change nothing'],
+      ['t set <KEY>', 'install a key, keep the old one'],
+      ['t rotate <KEY>', 'test, install, erase the old everywhere'],
+      ['t purge', 'stop opencode, erase stale keys, verify'],
+      ['t verify', 'exit 1 if a stale key survives'],
+      ['t audit', 'where every key lives'],
+      ['t add | switch | remove', 'wallet: add a key, or pick one to act on'],
+    ]],
+  ];
+  for (const [g, list] of rows) {
+    group(g);
+    for (const [cmd, hint] of list) console.log(`  ${pad(accent(cmd), 24)} ${dim(hint)}`);
+  }
+  console.log('');
+  console.log(`  ${dim('flags')}  --dry-run  --yes  --force  --connect  --keep-old  --no-history`);
+  console.log(`  ${dim('       ')} --no-sqlite  --no-refill  --keep-backups  --fresh  --all  --json`);
+}
+
+/** Sent back when a command name is not one we know. */
+const UNKNOWN = Symbol('unknown');
+
+/**
+ * The single place a command name turns into work. The shell and the menu both
+ * go through here, so the menu is a superset of the CLI and not a copy of it.
+ * Nothing in here exits the process — it returns a number when the caller
+ * should use it as an exit code.
+ */
+async function dispatch(cmd, args, flags) {
+  switch (cmd) {
+    case 'status':
+      return cmdStatus(flags);
+    case 'usage':
+      return cmdUsage(flags.json);
+    case 'audit':
+      return cmdAudit(flags.json);
+    case 'models':
+      return cmdModels(flags);
+    case 'agents':
+      return cmdAgents(flags);
+    case 'keys':
+    case 'wallet':
+      return await keysScreen();
+    case 'replace':
+      return await replaceFlow();
+    case 'add':
+      return await addFlow();
+    case 'switch':
+    case 'remove':
+      // both act on a *chosen* key, so they open the wallet and let you pick
+      return await keysScreen();
+    case 'doctor':
+      return await cmdDoctor();
+    case 'setup':
+    case 'init':
+      return await cmdSetup(args[0], flags);
+    case 'connect':
+    case 'link': {
+      const linked = await cmdConnect(args, flags);
+      linkedDoneScreen(linked, 'agents linked');
+      return 0;
+    }
+    case 'restart':
+      return cmdRestart(flags);
+    case 'check': {
+      if (!args[0]) throw new UserError('usage: t check <KEY>');
+      return await cmdCheck(args[0]);
+    }
+    case 'set': {
+      if (!args[0]) throw new UserError('usage: t set <KEY>');
+      return await cmdSet(args, args[0], flags);
+    }
+    case 'rotate': {
+      if (!args[0]) throw new UserError('usage: t rotate <KEY>');
+      return await cmdRotate(args, args[0], flags);
+    }
+    case 'purge':
+      return await cmdPurge(args, flags);
+    case 'verify':
+      return cmdVerify();
+    case 'test-glyphs':
+      return cmdTestGlyphs();
+    case undefined:
+      // bare `t` opens the menu; anything non-interactive gets the help page
+      return IN_TTY && OUT_TTY ? await menu() : usage();
+    case 'menu':
+      return await menu();
+    case 'help':
+    case '--help':
+    case '-h':
+      return usage(flags.all);
+    default:
+      return UNKNOWN;
+  }
+}
+
+async function main() {
+  const argv = process.argv.slice(2);
+  if (argv.length === 1 && (argv[0] === '--version' || argv[0] === '-v')) {
+    console.log('1.0.0');
+    return 0;
+  }
+  const { flags, rest } = parseArgs(argv);
+  const [cmd, ...args] = rest;
+  const out = await dispatch(cmd, args, flags);
+  if (out === UNKNOWN) {
+    console.error(`  ${red(G.no)} no command called "${cmd}"`);
+    console.error(`    ${dim(G.to)} open t and pick a number`);
+    console.error(`      ${dim('advanced: t help --all')}`);
+    process.exit(2);
+  }
+  return typeof out === 'number' ? out : 0;
+}
+
+// The reader keeps process.stdin flowing, so a run that read input must close
+// it explicitly or node would never exit.
+process.on('exit', closeInput);
+
+main()
+  .then((code) => {
+    const read = !!INPUT;
+    closeInput();
+    if (read) process.exit(typeof code === 'number' ? code : 0);
+    if (typeof code === 'number') process.exitCode = code;
+  })
+  .catch((e) => {
+    closeInput();
+    if (e instanceof UserError) die(e.message);
+    die(e.stack || e.message);
+  });

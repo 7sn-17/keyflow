@@ -1,0 +1,5 @@
+keys.json
+.bak.
+*.th-backup
+node_modules/
+*.log

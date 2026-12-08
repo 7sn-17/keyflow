@@ -1,0 +1,490 @@
+# th-key — Token Harbor key manager
+
+`~/.tokenharbor/bin/th-key` (on PATH, so just `th-key`).
+
+Swaps the gateway API key everywhere it is written, then erases the old one from
+every place it was ever copied. Node ≥ 22 only, no dependencies (nothing from
+npm — the standard library, including `node:sqlite`).
+
+Two names, one program: `th-key` and `t` (a symlink in `~/.tokenharbor/bin`, on
+PATH). `t status`, `t rotate …`, everything.
+
+**Just type `t`.** The menu is the product; the subcommands exist so scripts (and
+the menu itself) can call the same code.
+
+## Menu
+
+```
+  Token Harbor · key manager                  thk_live_lds…ktFE #9c9d10acfe
+  ──────────────────────────────────────────────────────────────────────────
+
+  1  Set up this machine    key → verify → install → link tools
+  2  Status & models        health, allowance, what it unlocks
+  3  My keys                switch, add, remove, quotas
+  4  Link & restart tools   wire the key in, then reload
+  5  Clean up               purge stale keys, verify
+  6  Doctor                 check every link in the chain
+
+  h  Help                   every command, one page
+  q  Quit
+  ❯
+```
+
+The menu stays six lines — no per-item tips, no sub-menus to memorise. The
+longer tail lives behind `h` and `t help --all`.
+
+Inside the menu you can type a **number** or **any command name** — with or
+without the leading `t`. The menu uses the **same dispatcher as the shell**, so
+every subcommand — current or future — works inside the menu automatically,
+with nothing to keep in sync:
+
+```
+  3                 run that menu item
+  status            run the status command
+  t status          the same thing
+  verify            run it, then come straight back to the menu
+  purge --yes       flags work too
+  q                 quit
+```
+
+There is no list of command names in the menu code: whatever `t <cmd>` accepts
+on the command line is accepted at the prompt. If you add a subcommand
+tomorrow, it is reachable from the menu the same day.
+
+Nothing exits the process while you are in the menu — a command runs, prints,
+and the menu comes back. Single letters still work as shortcuts: `s` status,
+`k` keys, `d` doctor, `m` models, `c` purge, `v` verify, `a` audit, `l` connect,
+`r` restart. They are consulted *after* the dispatcher, so a real subcommand can
+never be shadowed by one. After an action the menu waits for **Enter** before
+redrawing, so you can read the output instead of watching it scroll past.
+
+Short messages **inside** a flow — “that key is already in the wallet”, a
+refusal, a key the gateway rejects — also hold the screen with
+`press Enter to continue ❯`, then return to the previous screen. Progressive
+steps and the final completion screen never pause. When the output is
+piped there is no prompt at all.
+
+### Flows
+
+Multi-step screens (`switch`, `add`) print one step at a time as a small tree:
+`[1] …`, a `│` spine, then `╰─▶ [2]` on the same line as the next marker, so
+each step bends into the next. Only the step you are on is shown. With
+`TH_ASCII=1` the same shape uses `+ | - >`. If a glyph renders as a box or a
+blank, `t test-glyphs` prints every glyph the tool draws, with its code point.
+
+Press a number (or the command name: `status`, `setup`, `doctor`, …). After an
+action the menu waits for **Enter** before redrawing, so you can read the output
+instead of watching it scroll past. `h` shows the short help page; `t help --all`
+lists every subcommand with its flags.
+
+## 1 — Set up this machine (the whole first run)
+
+```
+  Token Harbor · setup                                   key → tools → restart
+  ──────────────────────────────────────────────────────────────────────────
+
+  Paste your Token Harbor key
+  paste key ❯
+  checking thk_live_… — nothing is written until it passes
+  ✓  accepted by gateway    95 models
+  ✓  free route available   deepseek-v4.1-flash:free +3 more
+  ✓  completion works       reply in 412 ms
+  ✓  plan                   free · 88% left · resets 2026-12-14
+  ✓  not already installed
+```
+
+Then it installs the key, links every AI tool it can find and offers to stop
+whatever is running so the next launch reads the new config:
+
+```bash
+t setup                       # key already installed → refresh + link + restart
+t setup thk_live_NEW...       # install this one, then link
+t setup --fresh               # always ask for a key, even if one is installed
+t setup --dry-run             # preview only; links and restarts nothing
+```
+
+`setup` is safe to re-run: with a working key it never asks for one again.
+
+## 2 — Status & models
+
+```
+  Token Harbor · status                                    #9c9d10acfe
+  ──────────────────────────────────────────────────────────────────
+  key         thk_live_lds…ktFE
+  gateway     tokenharbor.ai
+  models      95  · 4 free
+
+  ALLOWANCE
+  ██████████████████████████░░░░  88% left
+  12% used on the free plan · resets 2026-12-14 17:36 UTC
+
+  FREE ROUTES
+  · deepseek-v4.1-flash:free
+  · mimo-v2.6-flash:free
+```
+
+`t status --json` prints the same facts as JSON (including `left_pct`), and
+`t models --all` lists every route, not just the free ones.
+
+## 3 — My keys (the wallet)
+
+`~/.tokenharbor/keys.json` (mode `0600`) holds one entry per key you own:
+
+```json
+{
+  "id": "ktFE",
+  "label": null,
+  "key": "thk_live_...",
+  "last_used_pct": 58,
+  "last_reset": "2026-12-15T22:50Z",
+  "last_checked": "2026-12-08T10:42Z"
+}
+```
+
+The active key is still mirrored into the live configs. Inactive keys live in
+this file and nowhere else. The active key registers itself the first time you
+open the screen.
+
+States:
+
+- `●` **active** — the key in charge, mirrored into config.json and env.sh
+- `○` **stored** — kept in the wallet, written to no other file
+- `✗` **exhausted** — 0% left (or the gateway did not answer)
+
+Actions on an inactive key (pick its letter):
+
+- `s` **switch** — this key becomes active
+- `n` **rename** — optional nickname, shown dim after the mask
+- `d` **remove** — from the wallet only; the key file is untouched
+- `f` **forget & purge** — erase it from every file, log, shell history and
+  `opencode.db`, then remove it from the wallet
+
+On the active key only `n` works. `d` and `f` are refused with a pointer to
+switch first.
+
+### What “replace” means in each command
+
+| command | configs | old key on disk | old key in keys.json |
+|---|---|---|---|
+| `switch` | rewritten | erased everywhere | **kept** |
+| `rotate` | rewritten | erased everywhere | **removed** |
+| `purge` | untouched | erased, unless it is in the wallet | untouched |
+| `verify` | untouched | exit 1 only for keys **outside** the wallet | untouched |
+
+So a key you keep in the wallet is treated as intentional: `t verify` stays
+quiet about it and `t purge` will not scrub it. `t rotate` is the full
+replacement — it does what `switch` does and also drops the old key.
+
+### Quotas
+
+Entering My keys fetches every key's allowance in parallel, one call per key,
+and shows it as a coloured bar. Nothing is cached: re-rendering after an action
+reuses the numbers just fetched, but leaving and coming back fetches again. The
+main menu only looks at the active key — one call per open.
+
+### Renewal
+
+When the active key's recorded usage was ≥95% before its reset time and is now
+<5%, the menu prints one dim line:
+
+```
+  ✓ renewed: 100% left (was 98% · reset Dec 15)
+```
+
+This happens on demand, when you open the tool. There is no daemon, no polling
+and no background check — if `t` is not open, nothing happens.
+
+## 4 — Link & restart tools
+
+Detects AI tools two ways — the config directory *and* the binary on `PATH` —
+then hands them to the official linker with the key **pinned** to the one `t`
+manages (the CLI otherwise prefers `$TOKENHARBOR_API_KEY`, which could link a
+different key). The CLI's own output is captured; the screen you see is the
+tool's own completion box.
+
+When it finishes you get one box, not a wall of per-agent lines:
+
+```
+  ╭──────────────────────────────────────────────────────────────╮
+  │  Token Harbor · setup complete                               │
+  ╰──────────────────────────────────────────────────────────────╯
+
+    ✓ 10 agents configured
+
+     Claude Code · Codex CLI · opencode · Continue · Aider · OpenClaw · pi
+     omp · Hermes · Qwen Code
+
+    ──────────────────────────────────────────────────────────────
+
+     open a NEW terminal — every tool is ready to use
+
+     t agents     see how to launch each one
+     t help       every command, one page
+```
+
+```bash
+t agents                 # what is actually installed on this machine
+t agents --all           # everything the tool supports, missing ones dimmed
+t agents --json          # the same rows, machine-readable
+t connect                # everything detected
+t connect codex          # one tool
+t restart                # stop running tools so the next launch reloads
+```
+
+`t agents` shows only agents actually present on your machine. An agent is
+listed only when its config directory (or its binary on `PATH`) was really
+found — nothing appears just because the connector knows its name. Use
+`t agents --all` to see everything the tool supports, with the ones you do not
+have dimmed at the bottom.
+
+```
+   ✓ claude     ❯ claude    /model to switch
+   ✓ codex      ❯ codex     uses $TOKENHARBOR_API_KEY
+   ✓ codebuddy  ❯ codebuddy provider preconfigured
+   ✓ opencode   ❯ opencode  pick "Token Harbor"
+   ✓ continue   pick "Token Harbor" in the model dropdown
+   ✓ aider      ❯ aider --model openai/deepseek-v4.1-flash:free
+   ✓ cursor     GUI — configure manually
+```
+
+`--json` prints the same rows — `[{"id","installed","linked","config"}]` — so
+a script sees exactly what the table shows.
+
+Exit code is 0 when every linked tool's config looks right, 1 when one is broken.
+
+**CodeBuddy** (`~/.codebuddy/settings.json`) is supported natively in this tool:
+the official connector does not ship it, so `t` merges its own `env` block into
+that file — `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `ANTHROPIC_BASE_URL`,
+`ANTHROPIC_AUTH_TOKEN` — keeping every other setting exactly as it was. CodeBuddy
+merges `settings.json.env` into its process environment at startup, so the key
+works whether you launch it from a shell or from a GUI.
+
+`restart` never touches the tool it is running inside — it walks `/proc` up the
+ancestor chain and excludes itself.
+
+When you switch keys from inside opencode, the tool offers to close that session
+too (after the switch is complete, with a 2-second delay so you see the
+confirmation). Answer `Y` to close it now, or exit and reopen opencode yourself.
+
+## 5 — Clean up
+
+Erases every non-current key from configs, shell rc, shell history, agent logs
+and the opencode SQLite store. Two things make it safe:
+
+**It stops the tools that are running.** A live session rewrites its own
+transcript from memory, so a scrub done under it is undone on its next save.
+
+```
+  opencode is running (pid 3909)
+
+  Stop it so the database can be scrubbed? [Y/n] y
+  · stopped opencode (pid 3909)
+  ...
+  Start opencode again? [y/N]
+```
+
+`Enter` means yes here; the restart question defaults to no, and nothing is ever
+started without an explicit `y`. If you answer `n` (or the process refuses to
+die) the database is skipped with a clear warning and everything else still
+happens. If you run the purge from *inside* opencode, it says so plainly.
+
+**It cannot leave you without a working key.** Before deleting anything it
+re-checks the key you are keeping; if that key is rejected it refuses.
+
+```bash
+t purge                  # ask first
+t purge --yes            # no prompts (stops tools, does not restart them)
+t purge --dry-run        # show what would change, touch nothing
+t purge --force          # scrub even while opencode runs (you have been warned)
+```
+
+## 6 — Doctor
+
+Answers “why isn’t this working?” in one pass — key, gateway, free route, plan,
+every linked tool’s config, leftover keys, and whether the database is held open.
+
+```
+  Token Harbor · doctor                                    #9c9d10acfe
+  ──────────────────────────────────────────────────────────────────
+
+  ✓  current key         thk_live_lds…ktFE
+  ✓  gateway             tokenharbor.ai reachable · 95 models
+  ✓  free route          4 available
+  ✓  plan                free · 88% left · resets 2026-12-14 17:36 UTC
+  ✓  Claude Code         configured
+  ✓  opencode            configured
+  ✗  Codex CLI           not configured for Token Harbor
+  ✓  leftovers           none on disk
+  ✓  database            free — nothing is holding it open
+
+  ✗ 1 problem(s) found
+
+  SUGGESTIONS
+    → open t and pick 4 (Link & restart tools)
+      advanced: t connect codex
+```
+
+Exit code is 0 when everything is fine, 1 when something needs attention, so it
+works as a one-line health check.
+
+## What gets written (before it is written)
+
+Every write shows a masked, line-level preview and asks once:
+
+```
+  ~/.bashrc
+  ──────────────────────────────────────────────
+  -  export TOKENHARBOR_API_KEY="thk_live_…kSH4"
+  +  export TOKENHARBOR_API_KEY="thk_live_…ktFE"
+
+  ~/.tokenharbor/config.json
+  ──────────────────────────────────────────────
+  -    "key": "thk_live_…kSH4",
+  +    "key": "thk_live_…ktFE",
+
+  … (3 more file(s))
+
+  Write these 5 files? [Y/n]
+```
+
+Only files that actually change are listed, keys are always masked, and
+`--yes` skips the preview (printing `wrote N file(s)`), `--dry-run` prints it and
+stops.
+
+## Nothing changes until the key proves itself
+
+Every command that writes or deletes runs the same pre-flight first:
+
+1. **accepted by gateway** — `/v1/models` authenticates
+2. **free route available** — the key exposes at least one `:free` model
+3. **completion works** — a real 1-token request returns 200
+4. **plan** — which plan it lands on, % left, reset date
+
+If any of the first three fail, **nothing is written** — no config is edited, no
+old key destroyed, exit code 1. That applies to `check`, `set`, `rotate`, `purge`
+and `setup`.
+
+When output is not a terminal, `t` prints the help page instead of waiting for
+input, so scripts never hang.
+
+## Commands (for scripts)
+
+| Command | What it does |
+|---|---|
+| `t` | open the menu |
+| `t setup [KEY]` | verify → install → link tools → restart, in one pass |
+| `t doctor` | check every link in the chain (exit 1 if anything is broken) |
+| `t status [--json]` | key health, plan, free-allowance %, reset time |
+| `t models [--all] [--json]` | models the key can use, free routes first |
+| `t usage [--json]` | just the allowance numbers |
+| `t agents [--all]` | every AI tool: installed / linked |
+| `t connect [id…]` | link the key into detected tools (or named ones) |
+| `t restart` | stop running tools so they reload the config |
+| `t audit [--json]` | inventory: every file and db row holding a `thk_` key |
+| `t check <KEY>` | full pre-flight on a key, writes nothing |
+| `t set <KEY>` | pre-flight, preview, install (keeps the old key) |
+| `t rotate <KEY>` | check + install + purge + verify — the full replacement |
+| `t purge` | erase stale keys (stops opencode first; gated on the current key) |
+| `t verify` | exit 1 if any key other than the current one survives |
+| `t help [--all]` | the short page / every command |
+
+Flags: `--dry-run` `--yes` `--force` `--connect` `--keep-old` `--no-history`
+`--no-sqlite` `--no-refill` `--keep-backups` `--fresh` `--all` `--json`
+
+Environment: `NO_COLOR=1` disables colour, `TH_ASCII=1` falls back to ASCII
+glyphs, `COLUMNS` sets the width (wrapped at `min(78, COLUMNS)`),
+`TOKENHARBOR_GATEWAY` points the tool at another gateway (used by tests),
+`TH_DEBUG=1` prints the tty detection to stderr on startup
+(`stdin.isTTY=… stdout.isTTY=… tty.isatty(0)=…`).
+
+Input is read through one long-lived `readline` interface. That matters: merely
+touching `process.stdin` puts a tty into non-blocking mode, so a hand-rolled
+`fs.readSync(0, …)` comes back `0`/`EAGAIN` before you type — which looks exactly
+like Ctrl-D. If the menu ever closes on its own, run `TH_DEBUG=1 t` and check
+that `IN_TTY`/`OUT_TTY` are true.
+
+## Typical run
+
+```bash
+t                              # menu → 3 → paste the new key → Enter
+```
+
+Or non-interactively:
+
+```bash
+t rotate thk_live_NEW... --yes  # skip the preview, then purge + verify
+t verify                        # exit 0 when nothing stale is left
+```
+
+`t rotate` stops a running opencode for you (asking first) — no need to close it
+by hand. Preview anything with `--dry-run`, which touches nothing:
+
+```bash
+t rotate thk_live_NEW... --dry-run
+```
+
+## Files it manages
+
+Live config (rewritten on `set`/`rotate`, kept `0600` under `~/.tokenharbor`):
+
+- `~/.tokenharbor/config.json` — `key`
+- `~/.tokenharbor/env.sh` — `TOKENHARBOR_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_AUTH_TOKEN`
+- `~/.config/opencode/opencode.json` — `apiKey` (kept as `{env:TOKENHARBOR_API_KEY}`)
+- `~/.continue/config.json`, `~/.claude/settings.json`, `~/.bashrc`
+- `~/.codebuddy/settings.json` — `env.OPENAI_API_KEY`, `env.ANTHROPIC_AUTH_TOKEN`
+
+The wallet (`0600`, never scanned for stale keys — it is where they are meant to
+live):
+
+- `~/.tokenharbor/keys.json` — every key you own, active and inactive
+
+Erased on `purge`:
+
+- `~/.bash_history`, `~/.local/state/opencode/prompt-history.jsonl`
+- `~/.local/share/opencode/log/*`, `~/.local/share/opencode/shell/**/*.out`
+- `~/.local/share/opencode/opencode.db` (+ WAL) — every text column, then `VACUUM`
+- secret-bearing backups: `*.th-backup`, `*.bak.*` (zeroed, then unlinked)
+
+After a purge, live configs are refilled with the **current** key, so the next
+shell still has a working `TOKENHARBOR_API_KEY` (`--no-refill` opts out).
+
+## How the allowance number is obtained
+
+There is no usage endpoint (`/v1/usage`, `/v1/credits`, … all 404). The gateway
+returns the allowance as headers on any completion:
+
+```
+x-th-plan: free
+x-th-free-used-pct: 0
+x-th-free-resets: 2026-12-15T08:23:38Z
+```
+
+`t status` sends one 1-token request to a `:free` model and reads them. Left % =
+`100 - used_pct`. The probe itself costs a few tokens of that allowance, and
+`used_pct` is an integer, so `0` means “under 1%”. Nothing is cached — two
+`t status` runs are two live calls.
+
+## Safety model
+
+- The key is never printed in full — only `thk_live_lds…ktFE #9c9d10acfe`
+  (mask + sha256 prefix). Logs, diffs, error messages and JSON all obey this.
+- Writes are atomic: temp file in the same directory, same mode, then rename.
+- The current key is never redacted; strict prefixes of any key always are
+  (a truncated key is still a leak and can never be a working credential).
+- A backup is only shredded if it actually holds something other than the
+  current key.
+- A process is only signalled when you say so, and it is never one of `t`’s own
+  ancestors.
+
+## Honest limits
+
+1. **Local deletion does not revoke anything.** A key stays valid until it is
+   revoked at <https://tokenharbor.ai/dashboard/api-keys>. Scrubbing only
+   removes your copies.
+2. **The database scrub needs opencode stopped.** `t purge` offers to stop it;
+   `--force` scrubs anyway while it runs, and a live session may write the keys
+   straight back — including anything you typed into its prompt.
+3. **`shred` on Android is best-effort.** F2FS/ext4 with flash wear levelling
+   cannot guarantee physical erasure; assume a forensic recovery is possible.
+4. Copies outside `$HOME` (another device, a backup, a chat transcript, a shell
+   on a server) are not reachable from here.
