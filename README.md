@@ -55,6 +55,11 @@ cd tokenharbor-key
 - **Multi-key wallet** — store many keys, switch in one step. The old key is
   erased from every file, log, and the opencode database on switch — nothing
   left behind.
+- **Backup & restore** — menu item 7 exports the whole wallet to one plaintext
+  JSON file — with a loud warning to keep it private — and imports keys back,
+  merging additively and never overwriting the active key. On Android it uses
+  the system file picker; elsewhere it searches common folders for a backup, or
+  takes a path.
 - **Live quota per key** — a colored bar, a reset countdown, per key.
   No caching, no stale numbers.
 - **Doctor** — one command that explains what is broken and how to fix it,
@@ -77,7 +82,7 @@ cd tokenharbor-key
 t          # open the menu — that's all you need
 ```
 
-Inside the menu you can type a number `1-6`, or any command name (with or
+Inside the menu you can type a number `1-7`, or any command name (with or
 without the leading `t`). The menu uses the same dispatcher as the shell, so
 every subcommand — current or future — works inside the menu automatically.
 
