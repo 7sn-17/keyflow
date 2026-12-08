@@ -74,9 +74,13 @@ cd tokenharbor-key
   next healthy key in milliseconds, and the stream is piped straight through. A
   stuck upstream gets a clean `504`, a mid-stream drop never crashes the engine,
   and when every key is spent the client gets a tidy `quota_exceeded` JSON error.
-  Zero-config: a missing `opencode.json` is created for you. `t proxy watch`
-  follows the live request log (status · key · latency). `t proxy stop` restores
-  (or removes) `opencode.json`.
+  Zero-config: a missing `opencode.json` is created for you. Proxy Control and
+  `t proxy status` render as cards (STATUS · TRAFFIC · WALLET HEALTH · ROUTING
+  PIPELINE) joined by flow arrows, and `t proxy watch` follows the live request
+  log (`✓ 200 / ↻ 429 · key · latency`). The green `●` in My Keys always marks
+  the key the engine is using right now — it moves when the proxy rotates, and
+  pressing `s` switches the engine to a key instantly, with no restart.
+  `t proxy stop` restores (or removes) `opencode.json`.
 - **Proxy-centric dashboard** — the main menu shows proxy state (green running /
   red stopped), lifetime request and rotation counts, and `N healthy · M exhausted`
   wallet health at a glance, with the active key in bright cyan. When the proxy

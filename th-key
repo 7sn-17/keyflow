@@ -64,7 +64,7 @@ const { execFileSync } = require('node:child_process');
 
 const HOME = os.homedir();
 const GATEWAY = (process.env.TOKENHARBOR_GATEWAY || 'https://tokenharbor.ai').replace(/\/+$/, '');
-const VERSION = '1.3.1';
+const VERSION = '1.3.2';
 
 // Piping into `head`/`less` closes stdout early; that is not an error.
 for (const stream of [process.stdout, process.stderr]) {
@@ -117,6 +117,9 @@ const PROXY_BAK_CREATED = '__th_proxy_created_config__';
 
 // Keys this server process has already seen answer 429.
 const PROXY_SPENT = new Set();
+// A key the user picked by hand (via `s`); kept first even if it looks spent.
+// null means "follow config.json", which is where the ● is read from.
+let PROXY_ACTIVE = null;
 
 // Files that hold a live key and must be rewritten on `set`.
 const CONFIG_FILES = [P.thConfig, P.thEnv, P.opencode, P.continueCfg, P.claudeCfg, P.codebuddyCfg, P.bashrc];
@@ -316,6 +319,87 @@ function panel(title, right = '') {
 
 function rule() {
   console.log(`  ${dim((UNI ? '─' : '-').repeat(IN))}`);
+}
+
+// ------------------------------------------------------------- dashboard cards
+// The Proxy screens use rounded cards and flow arrows instead of horizontal
+// rules. Each card is composed as an array of lines so two can sit side by side.
+
+/** The traffic-flow arrow that connects a key to an agent. */
+const PIPE = UNI ? '──▶' : '-->';
+
+/** A screen title with no rule under it — the cards carry the structure. */
+function screenTitle(title, right = '') {
+  const left = bold('Token Harbor') + dim(' · ') + title;
+  const gap = IN - len(left) - len(right) - 2;
+  console.log('');
+  console.log(gap > 0 ? `  ${left}${' '.repeat(gap)}${dim(right)}` : `  ${left}`);
+}
+
+/** Pad or truncate to exactly `n` visible columns (colour codes preserved). */
+function fit(s, n) {
+  s = String(s);
+  if (len(s) <= n) return pad(s, n);
+  let vis = 0;
+  let out = '';
+  const re = /\x1b\[[0-9;]*m|[\s\S]/g;
+  let m;
+  while ((m = re.exec(s))) {
+    const t = m[0];
+    if (t[0] === '\x1b') { out += t; continue; }
+    if (vis >= n - 1) break;
+    out += t;
+    vis++;
+  }
+  return `${out}…${COLOR ? '\x1b[0m' : ''}`;
+}
+
+/**
+ * A rounded card: title (and optional right-aligned tag), a blank row, then the
+ * body. Returns the box as lines with no outer indent, so `printSide` can place
+ * two cards next to each other and `printStack` can stack them full width.
+ */
+function cardBox(title, body = [], width = IN, right = '') {
+  const v = UNI ? '│' : '|';
+  const h = UNI ? '─' : '-';
+  const [tl, tr, bl, br] = UNI ? ['╭', '╮', '╰', '╯'] : ['+', '+', '+', '+'];
+  const w = Math.max(16, width);
+  const inner = w - 2;
+  const room = inner - 2;
+  const titleCell = right
+    ? `${fit(title, Math.max(1, room - len(right) - 1))} ${right}`
+    : fit(title, room);
+  return [
+    `${tl}${h.repeat(inner)}${tr}`,
+    `${v} ${fit(titleCell, room)} ${v}`,
+    `${v} ${' '.repeat(room)} ${v}`,
+    ...body.map((s) => `${v} ${fit(s, room)} ${v}`),
+    `${bl}${h.repeat(inner)}${br}`,
+  ];
+}
+
+/** Print two rendered cards side by side. */
+function printSide(left, right, gap = 1) {
+  const n = Math.max(left.length, right.length);
+  const lw = left.length ? len(left[0]) : 0;
+  const rw = right.length ? len(right[0]) : 0;
+  for (let i = 0; i < n; i++) {
+    const l = left[i] || ' '.repeat(lw);
+    const r = right[i] || ' '.repeat(rw);
+    console.log(`  ${l}${' '.repeat(gap)}${r}`);
+  }
+}
+
+/** Print one or more rendered cards stacked, full width. */
+function printStack(lines) {
+  for (const l of lines) console.log(`  ${l}`);
+}
+
+/** A proportional bar: `pct`% filled in `paint`, the rest dim. */
+function healthBar(pct, paint, width) {
+  const w = Math.max(1, width);
+  const on = Math.max(0, Math.min(w, Math.round(((Number(pct) || 0) / 100) * w)));
+  return paint(G.bar.repeat(on)) + dim(G.empty.repeat(w - on));
 }
 
 // Progressive disclosure: only the step you are on, never the ones ahead. Each
@@ -1136,6 +1220,33 @@ function ensureActiveInWallet() {
   const entries = readWallet();
   if (!cur || entries.some((e) => e.key === cur)) return entries;
   return walletUpsert(cur);
+}
+
+/**
+ * Point the *active* key at `key`. config.json is the source of truth the whole
+ * UI reads (`currentKey()`), so writing it here is what moves the green ● on
+ * My Keys — the proxy calls this the moment it rotates.
+ */
+function setActiveKey(key) {
+  if (!key || !String(key).startsWith('thk_')) return false;
+  let cfg = {};
+  try { cfg = JSON.parse(fs.readFileSync(P.thConfig, 'utf8')); } catch { cfg = {}; }
+  if (cfg.key !== key) {
+    const body = `${JSON.stringify({ ...cfg, key }, null, 2)}\n`;
+    try {
+      if (fs.existsSync(P.thConfig)) {
+        writeAtomic(P.thConfig, () => body, false);
+      } else {
+        fs.mkdirSync(path.dirname(P.thConfig), { recursive: true });
+        fs.writeFileSync(P.thConfig, body, { encoding: 'utf8', mode: 0o600 });
+        fs.chmodSync(P.thConfig, 0o600);
+      }
+    } catch {
+      return false;
+    }
+  }
+  try { ensureActiveInWallet(); } catch { /* best effort */ }
+  return true;
 }
 
 function walletKeys() {
@@ -2953,10 +3064,6 @@ function renderKeys(entries, quotas, letters, cur) {
     console.log('');
     console.log(`  ${dim('+ add your first backup key')}`);
   }
-  if (entries.some((e) => isDead(quotas.get(e.key)))) {
-    console.log('');
-    console.log(`  ${dim('· tip: press f to forget a dead key, or r to refresh.')}`);
-  }
 
   rule();
   console.log(`  ${dim('pick a letter to act on a key, or:')}`);
@@ -2978,9 +3085,6 @@ function printKeysPlain(entries, quotas, cur) {
     );
   }
   if (!entries.length) console.log('  none');
-  if (entries.some((e) => isDead(quotas.get(e.key)))) {
-    console.log(`  · tip: press f to forget a dead key, or r to refresh.`);
-  }
   console.log('');
 }
 
@@ -3279,14 +3383,13 @@ async function keyScreen(entry, quotas) {
         await hold('info', 'that key is already active');
         continue;
       }
-      // With the proxy up, manual switching is almost always a mistake.
+      // With the proxy up the switch is instant: point the engine at this key
+      // and let the ● move. No preflight, no config rewrite, no restart.
       if (proxyRunning()) {
-        process.stdout.write(`  ${yellow('!')} Proxy is running. It rotates automatically. Switch manually anyway? ${dim('[y/N]')} `);
-        const ans = await readLine('');
-        if (ans === null || !/^y/i.test(ans.trim())) {
-          await hold('info', 'cancelled — the proxy keeps rotating');
-          continue;
-        }
+        await proxyUseKey(current.key);
+        setActiveKey(current.key);
+        info(`proxy is now using ${shortMask(current.key)}`);
+        return 'back';
       }
       return await switchFlow(current, quotas);
     }
@@ -4267,9 +4370,24 @@ function proxyListenPort() {
   return Number(st && st.port) || PROXY_PORT;
 }
 
+/** Ask a running engine to use `key` right now; clears its spent mark too. */
+async function proxyUseKey(key) {
+  if (!key || !proxyRunning()) return false;
+  try {
+    const r = await fetch(`http://${PROXY_HOST}:${proxyListenPort()}/__proxy/use`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ key }),
+    });
+    return r.ok;
+  } catch {
+    return false;
+  }
+}
+
 /** The active key first, then the rest of the wallet — each key once. */
 function proxyRing() {
-  const cur = currentKey();
+  const cur = PROXY_ACTIVE || currentKey();
   const order = [];
   if (cur) order.push(cur);
   for (const e of readWallet()) if (e.key !== cur) order.push(e.key);
@@ -4285,6 +4403,16 @@ function proxyHealthy(key) {
     if (Number.isFinite(r) && r > Date.now()) return false;
   }
   return true;
+}
+
+/** Healthy candidates; a hand-picked key stays first even if it looks spent. */
+function proxyCandidates() {
+  const all = proxyRing();
+  const healthy = all.filter(proxyHealthy);
+  if (PROXY_ACTIVE && all.includes(PROXY_ACTIVE) && !healthy.includes(PROXY_ACTIVE)) {
+    return [PROXY_ACTIVE, ...healthy];
+  }
+  return healthy;
 }
 
 function headerOf(h, name) {
@@ -4368,7 +4496,7 @@ function proxyRequest(req, res, stats) {
 
   if (stats) { stats.totalRequests++; saveProxyStats(stats); }
 
-  const ring = proxyRing().filter(proxyHealthy);
+  const ring = proxyCandidates();
   if (!ring.length) {
     proxyLog(`${method} ${url} → 429 (no healthy key)`);
     return sendProxy(res, 429, PROXY_429_BODY);
@@ -4409,7 +4537,13 @@ function proxyRequest(req, res, stats) {
           upRes.resume();
           try { proxyReq.destroy(); } catch { /* already done */ }
           markSpent(key, headerOf(upRes.headers, 'x-th-free-resets'));
-          if (nextKey && stats) { stats.totalRotations++; saveProxyStats(stats); }
+          if (nextKey) {
+            if (stats) { stats.totalRotations++; saveProxyStats(stats); }
+            // Move the green ●: the active key (config.json) becomes the key the
+            // engine is now using, so My Keys shows it the moment it re-reads.
+            PROXY_ACTIVE = null;
+            setActiveKey(nextKey);
+          }
           proxyLog(`${method} ${url} → 429 (key: ${proxyKeyMask(key)})${nextKey ? ` rotating to ${proxyKeyMask(nextKey)}` : ''}`);
           // Rotate at once: the body is already buffered, so there is nothing
           // to wait for — no timer, no delay before the next key is tried.
@@ -4467,8 +4601,32 @@ function runProxyServer() {
       res.end(JSON.stringify({
         ok: true, pid: process.pid, port: PROXY_PORT, uptime: Math.round(process.uptime()),
         keys: proxyRing().length, spent: PROXY_SPENT.size,
+        active: proxyKeyMask(PROXY_ACTIVE || currentKey()),
         requests: stats.totalRequests, rotations: stats.totalRotations,
       }));
+      return;
+    }
+    // A manual `s` switch: adopt the chosen key in memory, at once.
+    if (req.url === '/__proxy/use' && (req.method === 'POST' || req.method === 'PUT')) {
+      let body = '';
+      req.on('data', (c) => { body += c; });
+      req.on('end', () => {
+        try {
+          const j = JSON.parse(body || '{}');
+          const key = typeof j.key === 'string' ? j.key : '';
+          if (!key.startsWith('thk_')) {
+            res.writeHead(400, { 'content-type': 'application/json' });
+            return res.end(JSON.stringify({ ok: false, error: 'bad key' }));
+          }
+          PROXY_ACTIVE = key;
+          PROXY_SPENT.delete(key);
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, active: proxyKeyMask(key) }));
+        } catch {
+          res.writeHead(400, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'bad body' }));
+        }
+      });
       return;
     }
     try {
@@ -4695,29 +4853,106 @@ async function cmdProxyStop() {
   return 0;
 }
 
-async function cmdProxyStatus() {
+/**
+ * Compose and print the four proxy cards — STATUS, TRAFFIC, WALLET HEALTH and
+ * ROUTING PIPELINE. Shared by `t proxy status` and the interactive control
+ * screen. Two cards sit side by side on a normal terminal and stack when the
+ * window is narrow (< 60 columns). Returns the data it rendered.
+ */
+async function renderProxyCards() {
   const pid = proxyRunning();
   const port = proxyListenPort();
-  head('proxy', `${PROXY_HOST}:${port}`);
-  console.log('');
-  if (pid) {
-    const st = proxyState() || {};
-    const up = st.started ? fmtDur(Math.max(0, Math.round((Date.now() - st.started) / 1000))) : '';
-    field('state', `${green(G.dot)} running · pid ${pid}${up ? ` · up ${up}` : ''}`);
-  } else {
-    field('state', `${dim(G.ring)} stopped`);
-  }
-  field('listen', `${PROXY_HOST}:${port}`);
-  field('upstream', GATEWAY);
-  const cur = currentKey();
-  field('active', cur ? tag(cur) : dim('<none>'));
+  const stats = readProxyStats();
   const wallet = readWallet();
   const health = walletHealth(wallet);
-  field('wallet', `${wallet.length} key${wallet.length === 1 ? '' : 's'} · ${health.healthy} healthy · ${health.exhausted} exhausted`);
-  const stats = readProxyStats();
-  field('requests', `${stats.totalRequests} total · ${stats.totalRotations} rotated`);
-  field('log', P.proxyLog.replace(HOME, '~'));
-  field('opencode', fs.existsSync(P.ocProxyBak) ? `${green(G.ok)} proxied · backup saved` : `${dim(G.ring)} direct`);
+  const cur = currentKey();
+  const st = proxyState() || {};
+  const up = st.started ? fmtDur(Math.max(0, Math.round((Date.now() - st.started) / 1000))) : '';
+  const sym = (u, a) => (UNI ? u : a);
+
+  const statusTitle = `${sym('◈', '#')} STATUS`;
+  const statusBody = pid
+    ? [
+        `${green(G.dot)} ${bold('Running')}`,
+        `${dim(`pid ${pid}`)} ${dim('·')} ${dim(`up ${up || '—'}`)}`,
+        `${dim(`${PROXY_HOST}:${port}`)}`,
+      ]
+    : [
+        `${red(G.ring)} ${red('Stopped')}`,
+        `${dim('not running')}`,
+        `${dim(`${PROXY_HOST}:${port}`)}`,
+      ];
+
+  const trafficTitle = `${sym('⚡', '*')} TRAFFIC`;
+  const trafficBody = [
+    `${bold(String(stats.totalRequests))} requests`,
+    `${bold(String(stats.totalRotations))} rotated`,
+    `${dim(P.proxyLog.replace(HOME, '~'))}`,
+  ];
+
+  const gap = 1;
+  const wide = COLS >= 60 && IN >= 40;
+  const leftW = wide ? Math.floor((IN - gap) / 2) : IN;
+  const rightW = wide ? IN - gap - leftW : IN;
+  const status = cardBox(statusTitle, statusBody, leftW);
+  const traffic = cardBox(trafficTitle, trafficBody, rightW);
+  if (wide) {
+    printSide(status, traffic, gap);
+  } else {
+    printStack(status);
+    console.log('');
+    printStack(traffic);
+  }
+
+  // Wallet health: one proportional bar per state.
+  const total = health.total;
+  const barW = Math.max(10, Math.min(34, IN - 24));
+  const hPct = total ? (health.healthy / total) * 100 : 0;
+  const ePct = total ? (health.exhausted / total) * 100 : 0;
+  const walletBody = [
+    `${healthBar(hPct, green, barW)}   ${green(`${health.healthy} healthy keys`)}`,
+    `${healthBar(ePct, red, barW)}   ${red(`${health.exhausted} exhausted keys`)}`,
+  ];
+  console.log('');
+  printStack(cardBox(`${sym('▦', '#')} WALLET HEALTH`, walletBody, IN, dim(`${total} keys`)));
+
+  // Routing: each key flows to an agent, connected by a PIPE arrow.
+  let agents = [];
+  try { agents = (await agentList()).filter((a) => a.detected); } catch { agents = []; }
+  agents = agents.slice(0, 3);
+  const ring = proxyRing();
+  const routeBody = [];
+  const rows = Math.max(ring.length, agents.length, 1);
+  for (let i = 0; i < Math.min(rows, 3); i++) {
+    const key = ring[i] || ring[0];
+    if (!key) { routeBody.push(`${dim('no keys yet — add one in My Keys')}`); break; }
+    const label = i === 0 ? 'Active' : 'Backup';
+    const keyCell = `[ ${label}: ${cyan(shortMask(key))} ]`;
+    const agent = agents[i];
+    if (!agent) {
+      routeBody.push(`${keyCell} ${dim(PIPE)} ${dim('[ waiting for an agent ]')}`);
+      continue;
+    }
+    const linked = agent.id === 'opencode' ? fs.existsSync(P.ocProxyBak) : agent.linked;
+    const state = linked
+      ? `${green(G.ok)} ${pid ? 'auto-rotating' : 'linked'}`
+      : `${dim(G.ring)} not linked`;
+    routeBody.push(`${keyCell} ${dim(PIPE)} ${pad(`[ ${bold(String(agent.id))} ]`, 16)} ${state}`);
+  }
+  routeBody.push('');
+  routeBody.push(fs.existsSync(P.ocProxyBak)
+    ? `${green(G.ok)} ${dim('opencode.json proxied · backup saved')}`
+    : `${dim(G.ring)} ${dim('opencode.json direct')}`);
+  console.log('');
+  printStack(cardBox(`${sym('⛓', '#')} ROUTING PIPELINE`, routeBody, IN));
+
+  return { pid, port, stats, health, cur };
+}
+
+async function cmdProxyStatus() {
+  screenTitle('proxy status', `${PROXY_HOST}:${proxyListenPort()}`);
+  console.log('');
+  await renderProxyCards();
   return 0;
 }
 
@@ -4735,19 +4970,20 @@ function watchLine(raw) {
   const clock = /\d{2}:\d{2}:\d{2}/.test(ts) ? ts.slice(11, 19) : ts.slice(0, 8);
   const m = line.match(/^\[[^\]]+\]\s+\S+\s+\S+\s+(?:→|->)\s+(\d{3})\s+\(key:\s*([^)\s]+)\)(.*)$/);
   if (!m) {
+    // lifecycle lines (listening, stopping) are shown quietly
     const rest = line.replace(/^\[[^\]]+\]\s*/, '').trim();
     if (!rest) return null;
-    return `  ${dim(`[${clock}]`)} ${dim(rest)}`;
+    return `   ${dim(clock)}  ${dim(rest)}`;
   }
   const [, status, key, rest] = m;
   const code = Number(status);
-  const paint = code === 429 || code >= 500 ? red : code >= 400 ? yellow : green;
-  let out = `  ${dim(`[${clock}]`)} ${paint(status)} ${dim('·')} ${dim('key:')} ${key}`;
+  const okc = code >= 200 && code < 300;
+  const glyph = code === 429 ? (UNI ? '↻' : 'R') : okc ? (UNI ? '✓' : '+') : (UNI ? '!' : 'x');
+  const paint = code === 429 ? yellow : okc ? green : red;
   const rot = rest.match(/rotating to\s+(\S+)/);
-  if (rot) out += ` ${dim(`(rotating to ${rot[1]})`)}`;
   const ms = rest.match(/(\d+)\s*ms/);
-  if (ms) out += ` ${dim(`· ${ms[1]}ms`)}`;
-  return out;
+  const detail = rot ? `${dim('rotating')} ${PIPE} ${cyan(rot[1])}` : ms ? `${bold(ms[1])}ms` : '';
+  return `   ${dim(clock)}  ${paint(glyph)} ${paint(status)}  ${dim('key:')} ${pad(key, 6)}  ${detail}`;
 }
 
 /** Print the last `n` request lines; returns how many were shown. */
@@ -4769,7 +5005,6 @@ function printRecentRequests(n = 10) {
  */
 async function cmdProxyWatch(args = []) {
   const pid = proxyRunning();
-  const port = proxyListenPort();
   const once = args.includes('--once');
   let tailN = WATCH_TAIL;
   for (const a of args) {
@@ -4777,14 +5012,17 @@ async function cmdProxyWatch(args = []) {
     if (Number.isFinite(n) && n > 0) tailN = Math.min(200, Math.floor(n));
   }
 
-  head('proxy · watch', pid ? `${PROXY_HOST}:${port}` : 'stopped');
-  console.log('');
   if (once) {
+    panel('Token Harbor · live traffic', 'once ');
+    console.log('');
     if (!printRecentRequests(tailN)) console.log(`  ${dim('no requests logged yet')}`);
     return 0;
   }
-  console.log(`  ${dim(`watching ${P.proxyLog.replace(HOME, '~')} — Ctrl-C to stop`)}`);
-  if (!pid) console.log(`  ${yellow('!')} the proxy is not running — new lines appear when it starts`);
+
+  panel('Token Harbor · live traffic', `${green(G.dot)} ${bold('LIVE')} `);
+  console.log('');
+  if (!pid) console.log(`  ${yellow('!')} ${dim('proxy is not running — new lines appear when it starts')}`);
+  console.log(`  ${dim(`watching ${P.proxyLog.replace(HOME, '~')} — press q to quit`)}`);
   console.log('');
 
   // Seed with the tail of the file, then follow from its current size.
@@ -4824,13 +5062,32 @@ async function cmdProxyWatch(args = []) {
   };
 
   return new Promise((resolve) => {
+    let stopped = false;
     const timer = setInterval(pump, 300);
+    const restore = () => {
+      try { if (process.stdin.isTTY) process.stdin.setRawMode(false); } catch { /* not a tty */ }
+      try { process.stdin.pause(); } catch { /* already paused */ }
+    };
     const stop = () => {
+      if (stopped) return;
+      stopped = true;
       clearInterval(timer);
+      restore();
       console.log('');
       console.log(`  ${dim('stopped watching')}`);
       resolve(0);
     };
+    // In a terminal, `q` (or Ctrl-C) leaves watch mode without a keypress.
+    if (IN_TTY && process.stdin.isTTY) {
+      try {
+        process.stdin.setRawMode(true);
+        process.stdin.resume();
+        process.stdin.on('data', (buf) => {
+          const s = buf.toString();
+          if (s === 'q' || s === 'Q' || s === '\u0003' || s === '\u001b') stop();
+        });
+      } catch { /* not a real tty after all */ }
+    }
     process.once('SIGINT', stop);
     process.once('SIGTERM', stop);
   });
@@ -4844,27 +5101,12 @@ async function cmdProxyWatch(args = []) {
 async function proxyScreen() {
   for (;;) {
     const pid = proxyRunning();
-    const port = proxyListenPort();
-    const stats = readProxyStats();
-    if (OUT_TTY) panel('Token Harbor · proxy control');
-    else console.log('\n  Token Harbor · proxy control');
+    screenTitle('proxy control', pid ? `${green(G.dot)} running` : `${red(G.ring)} stopped`);
     console.log('');
-    if (pid) {
-      const st = proxyState() || {};
-      const up = st.started ? fmtDur(Math.max(0, Math.round((Date.now() - st.started) / 1000))) : '';
-      console.log(`  ${green(G.dot)} ${bold('running')}   ${dim(`${PROXY_HOST}:${port}${up ? ` · up ${up}` : ''}`)}`);
-    } else {
-      console.log(`  ${dim(G.ring)} ${bold('stopped')}   ${dim(`${PROXY_HOST}:${port}`)}`);
-    }
-    console.log(`  ${dim(pad('requests', 9))}${stats.totalRequests} total · ${stats.totalRotations} rotated`);
-    console.log(`  ${dim(pad('log', 9))}${P.proxyLog.replace(HOME, '~')}`);
-    const wallet = readWallet();
-    const health = walletHealth(wallet);
-    console.log(`  ${dim(pad('wallet', 9))}${wallet.length} key${wallet.length === 1 ? '' : 's'} · ${green(`${health.healthy} healthy`)} ${dim('·')} ${red(`${health.exhausted} exhausted`)}`);
-    console.log(`  ${dim(pad('opencode', 9))}${fs.existsSync(P.ocProxyBak) ? `${green(G.ok)} proxied` : `${dim(G.ring)} direct`}`);
-    console.log('');
+    const { stats } = await renderProxyCards();
 
     if (!pid) {
+      console.log('');
       process.stdout.write(`  Start the proxy now? ${dim('[Y/n]')} ${accent(G.arrow)} `);
       const line = await readLine('');
       if (line === null) return 'quit';
@@ -4875,10 +5117,12 @@ async function proxyScreen() {
       return 0;
     }
 
-    console.log(`  ${accent('w')}  watch     ${dim('show the last few requests')}`);
-    console.log(`  ${accent('s')}  stop      ${dim('kill the proxy and restore opencode.json')}`);
-    console.log(`  ${accent('r')}  restart   ${dim('stop, then start again')}`);
-    console.log(`  ${accent('q')}  back`);
+    console.log('');
+    console.log(`  ${accent('w')}  ${pad('watch', 10)} ${dim('show the last few requests')}`);
+    console.log(`  ${accent('s')}  ${pad('stop', 10)} ${dim('kill the proxy and restore configs')}`);
+    console.log(`  ${accent('r')}  ${pad('restart', 10)} ${dim('stop, then start again')}`);
+    console.log(`  ${accent('q')}  ${pad('back', 10)}`);
+    console.log('');
     const line = await readLine(`  ${accent(G.arrow)} `);
     if (line === null) return 'quit';
     const choice = line.trim().toLowerCase();
@@ -4897,12 +5141,14 @@ async function proxyScreen() {
     }
     if (choice === 'w') {
       console.log('');
+      panel('Token Harbor · recent traffic', `${stats.totalRequests} req · ${stats.totalRotations} rot `);
+      console.log('');
       if (!printRecentRequests(10)) console.log(`  ${dim('no requests logged yet')}`);
       await holdPrompt();
       console.log('');
       continue;
     }
-    await hold('warn', `no option "${choice}" — s, r, w or q`);
+    await hold('warn', `no option "${choice}" — w, s, r or q`);
     console.log('');
   }
 }

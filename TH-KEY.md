@@ -63,13 +63,15 @@ tomorrow, it is reachable from the menu the same day.
 
 ### Menu items
 
-- **1 Proxy Control** — stopped: offers to start; running: shows the live
-  counters and offers **watch** (last few requests), stop or restart. The
-  continuous stream itself is `t proxy watch` (below).
-- **2 My Keys** — the wallet: add/remove/rename and per-key quotas. Manual
-  switching is still there (`s` on a key), but when the proxy is running it asks
-  first: `! Proxy is running. It rotates automatically. Switch manually anyway?
-  [y/N]`.
+- **1 Proxy Control** — stopped: offers to start; running: shows four **cards**
+  (STATUS, TRAFFIC, WALLET HEALTH, ROUTING PIPELINE — side by side on a wide
+  terminal, stacked when narrow) and offers **watch** (last few requests), stop
+  or restart. The continuous stream itself is `t proxy watch` (below).
+- **2 My Keys** — the wallet: add/remove/rename and per-key quotas. The green
+  **●** always marks the key the proxy is using right now — it moves on its own
+  when the engine rotates, and pressing `s` on a key switches the engine to it
+  **instantly** (no restart; it prints `· proxy is now using thk_live_…XyZw`).
+  With the proxy stopped, `s` is the classic switch (write configs, restart).
 - **3 Doctor** — every link in the chain, now including **proxy** (is it
   running?) and **opencode → proxy** (is it pointed at it?). Clean up is no
   longer its own item: when stale keys are found, Doctor offers to purge them in
@@ -177,7 +179,10 @@ open the screen.
 
 States:
 
-- `●` **active** — the key in charge, mirrored into config.json and env.sh
+- `●` **active** — the key in charge, mirrored into config.json and env.sh.
+  When the proxy is running, this is the key the engine is using *right now*:
+  the engine rewrites the active key the moment it rotates on a 429, so the `●`
+  simply follows it — no extra markers, no labels.
 - `○` **stored** — kept in the wallet, written to no other file
 - `✗` **exhausted** — 0% left, or the gateway answered 429; still a valid key
 - `✗` **invalid** / **revoked** — 401 / 403; the key itself is dead
@@ -193,7 +198,11 @@ the key into the wallet.
 
 Actions on an inactive key (pick its letter):
 
-- `s` **switch** — this key becomes active
+- `s` **switch** — this key becomes active. If the proxy is running, the change
+  is instant: the engine adopts the key immediately and My Keys prints
+  `· proxy is now using thk_live_…XyZw` (no config rewrite, no agent restart).
+  With the proxy stopped, `s` is the classic switch: preflight, write the
+  configs, restart the running agents.
 - `n` **rename** — optional nickname, shown dim after the mask
 - `d` **remove** — from the wallet only; the key file is untouched
 - `f` **forget & purge** — erase it from every file, log, shell history and
@@ -567,7 +576,11 @@ x-th-free-resets: 2026-12-15T08:23:38Z
 
 `t proxy start` runs a small OpenAI-compatible proxy on `127.0.0.1:8080` so one
 client can spread its traffic across the whole wallet. It is the first menu
-item: **1 Proxy Control** (start, stop, restart, watch).
+item: **1 Proxy Control** (start, stop, restart, watch), which — like
+`t proxy status` — renders as four rounded **cards** instead of a wall of labels:
+STATUS and TRAFFIC sit side by side, then full-width WALLET HEALTH and ROUTING
+PIPELINE cards (side by side become stacked below 60 columns). A green `●` marks
+“running”, red `○` “stopped”; each key is joined to an agent by a `──▶` arrow.
 
 - Requests are forwarded to the gateway with the **active** key; the response is
   piped straight back, so streamed (`text/event-stream`) replies arrive chunk by
@@ -576,9 +589,11 @@ item: **1 Proxy Control** (start, stop, restart, watch).
   exact same bytes with the next key — never a stream that has already been
   consumed.
 - On a **429** the key is marked exhausted (its `last_used_pct` becomes 100 and
-  the 429’s reset date is kept) and the same request is retried **immediately**
-  with the next healthy key from `keys.json` — no timers, no artificial delay.
-  The client never sees the 429 unless **every** key is spent.
+  the 429’s reset date is kept), the **active key is switched** to the next
+  healthy one, and the same request is retried **immediately** — no timers, no
+  artificial delay. Switching the active key is what moves the green `●` in
+  My Keys, with no extra markers anywhere. The client never sees the 429 unless
+  **every** key is spent.
 - A key counts as healthy unless it is already spent and has not reset yet.
 - **Timeouts:** if the gateway accepts the connection but never answers, the
   engine aborts at `TH_PROXY_TIMEOUT_MS` (default 30s) and returns
@@ -617,12 +632,13 @@ form:
 ```
 
 `t proxy watch` follows that file live — it seeds with the last few requests and
-then prints each new one as it happens (Ctrl-C to stop):
+then prints each new one as it happens. A green `✓` marks a 2xx, a yellow `↻` a
+429, and the next key is shown after a `──▶`; press `q` (or Ctrl-C) to stop:
 
 ```
-[21:03:00] 200 · key: …K-n5 · 340ms
-[21:04:12] 429 · key: …K-n5 (rotating to …ktFE)
-[21:04:12] 200 · key: …ktFE · 410ms
+21:03:00  ✓ 200  key: …K-n5   340ms
+21:04:12  ↻ 429  key: …K-n5   rotating ──▶ …ktFE
+21:04:12  ✓ 200  key: …ktFE  410ms
 ```
 
 `t proxy watch --once` prints the tail and exits (handy in scripts). The
