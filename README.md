@@ -12,7 +12,6 @@ database — all from one screen.
 
 ![menu screenshot](screenshots/menu.png)
 
-*(screenshot placeholder — the real PNG will be added later)*
 
 ## Install
 
@@ -71,8 +70,6 @@ cd tokenharbor-key
 |---|---|
 | ![wallet](screenshots/my-keys.png) | ![doctor](screenshots/doctor.png) |
 | Wallet — switch, add, remove, quotas | Doctor — one pass, one verdict |
-
-*(placeholders — real PNGs to be added)*
 
 ## Usage
 
