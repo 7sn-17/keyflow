@@ -157,11 +157,13 @@ States:
 - `✗` **invalid** / **revoked** — 401 / 403; the key itself is dead
 - `!` **timeout** — no answer (timeout or refused connection)
 
-Every row carries a reset column on the right (`6d · Dec 13`). For an exhausted
-key it is read from the `x-th-free-resets` header on the 429, then falls back to
-`last_reset` in keys.json, then `· unknown`. Invalid/revoked keys show `· —`.
-A 429 never blocks `t add` or `t check`: both print
-`✓ key is valid (currently exhausted)` and let the key into the wallet.
+Every row carries a reset column on the right (`6d · Dec 13`). A 429 uses the
+`x-th-free-resets` header from that response; if it is missing it falls back to
+that key's own `last_reset` in keys.json, and only then to `· unknown`. No
+estimates and no borrowing from another key. A 200 uses its own header, falling
+back to `last_reset`. Invalid/revoked keys show `· —`. A 429 never blocks
+`t add` or `t check`: both print `✓ key is valid (currently exhausted)` and let
+the key into the wallet.
 
 Actions on an inactive key (pick its letter):
 

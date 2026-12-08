@@ -63,7 +63,7 @@ const { execFileSync } = require('node:child_process');
 
 const HOME = os.homedir();
 const GATEWAY = (process.env.TOKENHARBOR_GATEWAY || 'https://tokenharbor.ai').replace(/\/+$/, '');
-const VERSION = '1.2.6';
+const VERSION = '1.2.7';
 
 // Piping into `head`/`less` closes stdout early; that is not an error.
 for (const stream of [process.stdout, process.stderr]) {
@@ -2805,6 +2805,15 @@ function keyState(e, q, cur) {
 function resetCell(q, entry) {
   const kind = q && q.kind;
   if (kind === 'invalid' || kind === 'revoked') return '· —';
+  // 429: the newest header first, then this key's own stored date. Never
+  // borrow from another key and never estimate; with neither, stay `· unknown`.
+  if (q && q.status === 429) {
+    const own = (q.resets || (entry && entry.last_reset)) || null;
+    if (!own) return '· unknown';
+    const d429 = daysUntil(own);
+    if (d429 === null) return '· unknown';
+    return `${d429}d · ${fmtDate(own)}`;
+  }
   const resets = (q && q.resets) || (entry && entry.last_reset) || null;
   if (!resets) return '· unknown';
   const d = daysUntil(resets);
