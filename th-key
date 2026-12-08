@@ -3278,6 +3278,7 @@ function parseArgs(argv) {
     else if (a === '--fresh') flags.fresh = true;
     else if (a === '--force') flags.force = true;
     else if (a === '--key') flags.keys.push(argv[++i]);
+    else if (a === '--help' || a === '-h') rest.push(a);
     else if (a.startsWith('-')) throw new UserError(`unknown flag ${a}`);
     else rest.push(a);
   }
@@ -3421,8 +3422,24 @@ async function dispatch(cmd, args, flags) {
 async function main() {
   const argv = process.argv.slice(2);
   if (argv.length === 1 && (argv[0] === '--version' || argv[0] === '-v')) {
-    console.log('1.0.0');
+    console.log('1.0.1');
     return 0;
+  }
+  // Safety net for automated runs: with TH_TEST set, refuse to operate on the
+  // real home directory, so a test that forgets to set HOME can never write to
+  // or scrub real credentials.
+  if (process.env.TH_TEST === '1') {
+    let realHome = '';
+    try {
+      realHome = os.userInfo().homedir;
+    } catch {
+      /* no passwd entry for this uid */
+    }
+    if (realHome && path.resolve(process.env.HOME || '.') === path.resolve(realHome)) {
+      console.error('  th-key: refusing to run with TH_TEST=1 against the real home directory');
+      console.error('          point HOME at a throwaway directory first');
+      process.exit(3);
+    }
   }
   const { flags, rest } = parseArgs(argv);
   const [cmd, ...args] = rest;
