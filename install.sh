@@ -45,6 +45,18 @@ human_size() {
   fi
 }
 
+# Size of a file in bytes; 0 while the background download has not created it.
+# NOTE: `wc -c < "$file"` on a missing file makes *bash* print "No such file or
+# directory" to stderr (the `<` redirect is the shell's, not wc's), which is what
+# used to break the single progress line. Guard with [ -f ] first.
+file_size() {
+  if [ -f "$1" ]; then
+    wc -c < "$1" 2>/dev/null || echo 0
+  else
+    echo 0
+  fi
+}
+
 # Content-Length for one URL (0 when unknown).
 remote_size() {
   local url="$1" n
@@ -93,13 +105,13 @@ render_bar() {
 download_one() {
   local url="$1" dest="$2"
   local dlpid bytes t extra pct
-  curl -fsSL "$url" -o "$dest" 2>/dev/null &
+  curl -fsSL --connect-timeout 20 --retry 0 "$url" -o "$dest" 2>/dev/null &
   dlpid=$!
   # a download that finishes inside the fast window gets no animation
   sleep 0.15
   if kill -0 "$dlpid" 2>/dev/null; then
     while kill -0 "$dlpid" 2>/dev/null; do
-      bytes="$(wc -c < "$dest" 2>/dev/null || echo 0)"
+      bytes="$(file_size "$dest")"
       extra="$bytes"
       t="$(date +%s)"
       if [ "$t" -gt "$BAR_LAST_T" ]; then
@@ -115,7 +127,7 @@ download_one() {
     rm -f "$dest"
     return 1
   fi
-  bytes="$(wc -c < "$dest" 2>/dev/null || echo 0)"
+  bytes="$(file_size "$dest")"
   BAR_DONE=$(( BAR_DONE + bytes ))
   return 0
 }
@@ -160,8 +172,19 @@ main() {
 
   # ── safe temp dir under $HOME (never $PREFIX/tmp) ─────────────────────
   local tmp_dir="$HOME/.tokenharbor/tmp"
-  mkdir -p "$bin_dir" "$HOME/.tokenharbor" "$tmp_dir"
-  chmod 700 "$tmp_dir"
+  if ! mkdir -p "$bin_dir" 2>/dev/null; then
+    echo "error: cannot create $bin_dir"
+    return 1
+  fi
+  if ! mkdir -p "$HOME/.tokenharbor" 2>/dev/null; then
+    echo "error: cannot create $HOME/.tokenharbor"
+    return 1
+  fi
+  if ! mkdir -p "$tmp_dir" 2>/dev/null || [ ! -d "$tmp_dir" ] || [ ! -w "$tmp_dir" ]; then
+    echo "error: cannot create a writable temp dir at $tmp_dir"
+    return 1
+  fi
+  chmod 700 "$tmp_dir" 2>/dev/null || true
 
   local key_tmp="$tmp_dir/th-key.$$"
   local doc_tmp="$tmp_dir/TH-KEY.md.$$"
