@@ -63,7 +63,7 @@ const { execFileSync } = require('node:child_process');
 
 const HOME = os.homedir();
 const GATEWAY = (process.env.TOKENHARBOR_GATEWAY || 'https://tokenharbor.ai').replace(/\/+$/, '');
-const VERSION = '1.2.5';
+const VERSION = '1.2.6';
 
 // Piping into `head`/`less` closes stdout early; that is not an error.
 for (const stream of [process.stdout, process.stderr]) {
@@ -3242,10 +3242,10 @@ async function keysScreen() {
     renderKeys(entries, quotas, letters, cur);
 
     const line = await readLine(`  ${accent(G.arrow)} `);
-    if (line === null) return;
+    if (line === null) return 'quit';
     const choice = line.trim().toLowerCase();
     if (!choice) continue;
-    if (['q', 'back', '0'].includes(choice)) return;
+    if (['q', 'back', '0'].includes(choice)) return 'quit';
     if (choice === 'r') {
       quotas = null;
       continue;
@@ -3706,10 +3706,10 @@ async function backupScreen() {
     }
     console.log('');
     const line = await readLine(`  ${accent(G.arrow)} `);
-    if (line === null) return 0;
+    if (line === null) return 'quit';
     const c = line.trim().toLowerCase();
     if (!c) continue;
-    if (['q', 'back', '0'].includes(c)) return 0;
+    if (['q', 'back', '0'].includes(c)) return 'quit';
     if (c === '1') { await exportWallet(); continue; }
     if (c === '2') { await importWallet(); continue; }
     await hold('warn', `no option "${c}" — 1, 2 or q`);
@@ -3991,7 +3991,7 @@ async function menu() {
     let acted = true;
     try {
       if (/^[1-7]$/.test(word)) {
-        await runMenuItem(word);
+        if ((await runMenuItem(word)) === 'quit') acted = false;
       } else if (word === 'h' || word === '?') {
         helpShort();
       } else {
@@ -3999,20 +3999,27 @@ async function menu() {
         // `t <cmd>` accepts from the shell is accepted here, so a subcommand
         // added tomorrow works in the menu with no change to this file.
         const parsed = parseArgs(rest);
-        if ((await dispatch(word, parsed.rest, parsed.flags)) === UNKNOWN) {
+        const r = await dispatch(word, parsed.rest, parsed.flags);
+        if (r === UNKNOWN) {
           // A shortcut only applies when nothing in the dispatcher claimed the word.
           const alias = MENU_ALIASES[word.toLowerCase()];
-          if (alias) await dispatch(alias, parsed.rest, parsed.flags);
-          else {
+          if (alias) {
+            if ((await dispatch(alias, parsed.rest, parsed.flags)) === 'quit') acted = false;
+          } else {
             unknownInput(parts.join(' '));
             acted = false;
           }
+        } else if (r === 'quit') {
+          acted = false;
         }
       }
     } catch (e) {
       if (e instanceof UserError) fail(e.message);
       else throw e;
     }
+    // `q`/`0` in a sub-menu returns here with 'quit' — redraw at once instead of
+    // making the user press Enter. Real actions still pause so their output is
+    // readable.
     if (acted) await pause();
   }
 }

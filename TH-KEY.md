@@ -58,8 +58,9 @@ and the menu comes back. Single letters still work as shortcuts: `s` status,
 `r` restart. They are consulted *after* the dispatcher, so a real subcommand can
 never be shadowed by one. After an action the menu waits for **Enter** before
 redrawing, so you can read the output instead of watching it scroll past.
-Completion screens inside the menu pause for Enter; the same commands run from
-the shell exit immediately.
+Pressing `q` (or `0`) to leave a sub-menu redraws the parent immediately — no
+Enter. Completion screens inside the menu pause for Enter; the same commands run
+from the shell exit immediately.
 
 Short messages **inside** a flow — “that key is already in the wallet”, a
 refusal, a key the gateway rejects — also hold the screen with
