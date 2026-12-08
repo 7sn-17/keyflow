@@ -62,12 +62,16 @@ cd tokenharbor-key
   takes a path.
 - **Live quota per key** — a colored bar, a reset countdown, per key.
   No caching, no stale numbers.
-- **Doctor** — one command that explains what is broken and how to fix it,
-  line by line.
+- **Doctor** — one card for the whole auto-rotator: proxy engine, opencode
+  config, active key, wallet depth and leftovers, with suggestions for whatever
+  is wrong.
 - **11 agents supported out of the box** — opencode, Claude Code, Codex CLI,
   Continue, Aider, OpenClaw, pi, omp, Hermes, Qwen Code, CodeBuddy.
-- **Automatic shutdown** — when you switch keys while opencode is running, it
-  offers to stop it, scrub the database, and restart it.
+- **Auto-rotator first** — the help leads with `t proxy start` and
+  `t proxy status`. Manual switching (`t switch`, `t set`) lives under an
+  “advanced / fallback” heading for when the engine is off.
+- **Automatic shutdown** — on the rare manual switch while opencode is running,
+  it offers to stop it, scrub the database, and restart it.
 - **Local rotating proxy** — `t proxy start` runs an OpenAI-compatible proxy on
   `127.0.0.1:8080` that spreads traffic across the wallet. The request body is
   buffered, a 429 marks that key spent and retries the identical request with the
@@ -79,10 +83,12 @@ cd tokenharbor-key
   TRAFFIC · WALLET HEALTH · ROUTING PIPELINE) joined by flow arrows, sized to the
   real terminal so the borders always close; WALLET HEALTH is the **average**
   remaining quota across the wallet, not a key count. `t proxy watch` follows the
-  live request log (`✓ 200 / ↻ 429 · key · latency`). The green `●` in My Keys always marks
-  the key the engine is using right now — it moves when the proxy rotates, and
-  pressing `s` switches the engine to a key instantly, with no restart.
-  `t proxy stop` restores (or removes) `opencode.json`.
+  live request log (`✓ 200 / ↻ 429 · key · latency`). Adding a key just joins the
+  pool — no switch prompt. The green `●` in My Keys always marks the key the
+  engine is serving with right now: My Keys asks the running engine, so it never
+  parks the `●` on a spent key while a healthy one is in the pool, and pressing
+  `s` switches the engine to a key instantly, with no restart. `t proxy stop`
+  restores (or removes) `opencode.json`.
 - **Proxy-centric dashboard** — the main menu shows proxy state (green running /
   red stopped), lifetime request and rotation counts, and `N healthy · M exhausted`
   wallet health at a glance, with the active key in bright cyan. When the proxy

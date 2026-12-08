@@ -67,15 +67,18 @@ tomorrow, it is reachable from the menu the same day.
   (STATUS, TRAFFIC, WALLET HEALTH, ROUTING PIPELINE — side by side on a wide
   terminal, stacked when narrow) and offers **watch** (last few requests), stop
   or restart. The continuous stream itself is `t proxy watch` (below).
-- **2 My Keys** — the wallet: add/remove/rename and per-key quotas. The green
-  **●** always marks the key the proxy is using right now — it moves on its own
-  when the engine rotates, and pressing `s` on a key switches the engine to it
-  **instantly** (no restart; it prints `· proxy is now using thk_live_…XyZw`).
-  With the proxy stopped, `s` is the classic switch (write configs, restart).
-- **3 Doctor** — every link in the chain, now including **proxy** (is it
-  running?) and **opencode → proxy** (is it pointed at it?). Clean up is no
-  longer its own item: when stale keys are found, Doctor offers to purge them in
-  place (the CLI equivalent is still `t purge`).
+- **2 My Keys** — the pool: add/remove/rename and per-key quotas. The green
+  **●** always marks the key the engine is using **right now** — My Keys asks the
+  running engine for its active key and puts the `●` there, so it never sits on a
+  spent key while a healthy one is serving. Adding a key while the engine runs
+  just says `· added to the wallet · the proxy will rotate to it when needed.` —
+  no switch prompt. Pressing `s` on a key switches the engine to it **instantly**
+  (no restart; it prints `· proxy is now using thk_live_…XyZw`); with the engine
+  stopped, `s` is the classic switch (write configs, restart).
+- **3 Doctor** — the auto-rotator, in one card: **proxy engine** (running?),
+  **opencode config** (pointed at it?), **active key** (valid?), **wallet depth**
+  (enough healthy keys?), and **leftovers**. When stale keys are found, Doctor
+  offers to purge them in place (the CLI equivalent is still `t purge`).
 - **4 Backup & Restore** — export or import the wallet.
 - **5 Setup & Link** — (re)writes the agent configs and points `opencode.json` at
   the proxy. It does **not** start the proxy; that is Proxy Control's job.
@@ -360,32 +363,28 @@ t purge --force          # scrub even while opencode runs (you have been warned)
 
 ## Doctor
 
-Answers “why isn’t this working?” in one pass — key, gateway, free route, plan,
-proxy health (is it running? is opencode pointed at it?), every linked tool’s
-config, leftover keys, and whether the database is held open. When stale keys
-are found, Doctor offers to clean them up in place.
+Answers “is the auto-rotator healthy?” in one pass. It checks the engine, the
+client config, the key it is serving with, how deep the pool is, and any stale
+copies the old manual era left behind — then lists suggestions for whatever is
+wrong (offering to clean up leftovers in place).
 
 ```
-  Token Harbor · doctor                                    #9c9d10acfe
-  ──────────────────────────────────────────────────────────────────
+  ╭──────────────────────────────────────────────────────────────╮
+  │                          Token Harbor · doctor               │
+  ╰──────────────────────────────────────────────────────────────╯
 
-  ✓  current key         thk_live_lds…ktFE
-  ✓  gateway             tokenharbor.ai reachable · 95 models
-  ✓  free route          4 available
-  ✓  plan                free · 88% left · resets 2026-12-14 17:36 UTC
-  ✓  proxy               running · 127.0.0.1:8080 · 142 req, 3 rotated
-  ✓  opencode → proxy    baseURL http://127.0.0.1:8080/v1
-  ✓  Claude Code         configured
-  ✓  opencode            configured
-  ✗  Codex CLI           not configured for Token Harbor
-  ✓  leftovers           none on disk
-  ✓  database            free — nothing is holding it open
+  ✓  proxy engine        running on 127.0.0.1:8080 · 142 req, 3 rotated
+  ✓  opencode config     pointed to proxy
+  ✓  active key          valid (thk_live_…K-n5)
+  ✓  wallet depth        sufficient (5 healthy keys)
+  ✗  leftovers           3 stale locations in logs
 
   ✗ 1 problem(s) found
 
-  SUGGESTIONS
-    → link it again
-      advanced: t connect codex
+  ──────────────────────────────────────────────────────────────
+  suggestions
+  → run t → 2 (My Keys) and press 'f' to forget dead keys.
+  → if agents are not responding, run item 5 (Setup & Link).
 ```
 
 Exit code is 0 when everything is fine, 1 when something needs attention, so it
@@ -469,26 +468,29 @@ input, so scripts never hang.
 |---|---|
 | `t` | open the menu |
 | `t setup [KEY]` | verify → install → link tools → restart, in one pass |
-| `t doctor` | check every link in the chain (exit 1 if anything is broken) |
-| `t status [--json]` | key health, plan, free-allowance %, reset time |
+| `t doctor` | check the auto-rotator and every link (exit 1 if anything is broken) |
+| `t status [--json]` | proxy state first, then key health, plan, allowance, reset time |
 | `t models [--all] [--json]` | models the key can use, free routes first |
 | `t usage [--json]` | just the allowance numbers |
 | `t agents [--all]` | every AI tool: installed / linked |
-| `t connect [id…]` | link the key into detected tools (or named ones) |
+| `t connect [id…]` | wire the tools into the proxy (or named ones) |
 | `t restart` | stop running tools so they reload the config |
 | `t audit [--json]` | inventory: every file and db row holding a `thk_` key |
-| `t check <KEY>` | full pre-flight on a key, writes nothing |
-| `t set <KEY>` | pre-flight, preview, install (keeps the old key) |
-| `t rotate <KEY>` | check + install + purge + verify — the full replacement |
+| `t check <KEY>` | pre-flight; says if the key is ready for the proxy pool |
+| `t add` | add a key to the pool (no switch prompt when the proxy runs) |
+| `t set <KEY>` | advanced: pre-flight, preview, install (keeps the old key) |
+| `t rotate <KEY>` | advanced: check + install + purge + verify |
+| `t switch` | advanced/fallback: use one key directly when the proxy is off |
 | `t purge` | erase stale keys (stops opencode first; gated on the current key) |
 | `t verify` | exit 1 if any key other than the current one survives |
 | `t backup` | export or import the wallet (menu 4) |
 | `t export [path]` | write a plaintext backup of the wallet |
 | `t import <path>` | merge keys from a backup file into the wallet |
 | `t update` | download and install the latest version |
-| `t proxy start` | local rotating API proxy on `127.0.0.1:8080` (beta) |
-| `t proxy stop` | stop the proxy and restore `opencode.json` |
+| `t proxy start` | start the auto-rotator on `127.0.0.1:8080` |
 | `t proxy status` | engine state, listener, active key |
+| `t proxy watch` | follow requests live — status, key, latency |
+| `t proxy stop` | stop the proxy and restore `opencode.json` |
 | `t help [--all]` | the short page / every command |
 
 Flags: `--dry-run` `--yes` `--force` `--connect` `--keep-old` `--no-history`
@@ -594,10 +596,17 @@ are derived from the real terminal width, so the borders always close.
 - On a **429** the key is marked exhausted (its `last_used_pct` becomes 100 and
   the 429’s reset date is kept), the **active key is switched** to the next
   healthy one, and the same request is retried **immediately** — no timers, no
-  artificial delay. Switching the active key is what moves the green `●` in
-  My Keys, with no extra markers anywhere. The client never sees the 429 unless
-  **every** key is spent.
+  artificial delay. The client never sees the 429 unless **every** key is spent.
+- **State sync:** every rotation records the engine’s active key (in
+  `config.json` **and** in the engine’s own state), and My Keys asks the running
+  engine for its active key when it draws. The green `●` therefore sits on the
+  key actually serving requests — never on a spent key while a healthy one is in
+  the pool.
 - A key counts as healthy unless it is already spent and has not reset yet.
+- **Adding a key** while the engine runs just says
+  `· added to the wallet · the proxy will rotate to it when needed.` — there is
+  no switch prompt, because the engine will reach for it on its own. With the
+  engine stopped, add suggests `t proxy start`.
 - **Timeouts:** if the gateway accepts the connection but never answers, the
   engine aborts at `TH_PROXY_TIMEOUT_MS` (default 30s) and returns
   `504 Gateway Timeout` — it never waits forever. A socket that dies mid-stream

@@ -64,7 +64,7 @@ const { execFileSync } = require('node:child_process');
 
 const HOME = os.homedir();
 const GATEWAY = (process.env.TOKENHARBOR_GATEWAY || 'https://tokenharbor.ai').replace(/\/+$/, '');
-const VERSION = '1.3.3';
+const VERSION = '1.4.0';
 
 // Piping into `head`/`less` closes stdout early; that is not an error.
 for (const stream of [process.stdout, process.stderr]) {
@@ -345,13 +345,19 @@ function panel(title, right = '') {
     return;
   }
   const inner = IN - 2;
-  const content = `  ${title}`;
-  const gap = Math.max(0, inner - len(content) - len(right));
   const h = UNI ? '─' : '-';
   const v = UNI ? '│' : '|';
   const [tl, tr, bl, br] = UNI ? ['╭', '╮', '╰', '╯'] : ['+', '+', '+', '+'];
+  // Centre the title, with one space of breathing room from each border. An
+  // optional right-hand tag keeps its place and the title centres in what is left.
+  const tag = right ? ` ${right}` : '';
+  const tagRoom = right ? len(right) + 1 : 0;
+  const area = Math.max(1, inner - tagRoom);
+  const leftPad = Math.max(1, Math.floor((area - len(title)) / 2));
+  const rightPad = Math.max(1, area - len(title) - leftPad);
+  const content = `${' '.repeat(leftPad)}${title}${' '.repeat(rightPad)}${tag}`;
   console.log(`  ${tl}${h.repeat(inner)}${tr}`);
-  console.log(`  ${v}${content}${' '.repeat(gap)}${right}${v}`);
+  console.log(`  ${v}${fit(content, inner)}${v}`);
   console.log(`  ${bl}${h.repeat(inner)}${br}`);
 }
 
@@ -1066,11 +1072,11 @@ async function cmdCheck(key) {
   printSteps(pre.steps);
   console.log('');
   if (pre.ok) {
-    if (pre.exhausted) ok('key is valid (currently exhausted)');
-    else ok('this key works — safe to install');
+    if (pre.exhausted) ok('key is valid and ready for the proxy pool (currently exhausted)');
+    else ok('key is valid and ready for the proxy pool.');
     return 0;
   }
-  fail('this key does not work — do not install it');
+  fail('this key does not work — nothing was added to the pool');
   return 1;
 }
 
@@ -1079,6 +1085,9 @@ async function cmdStatus(flags = {}) {
   if (!key) throw new UserError(`no key in ${P.thConfig}`);
   if (flags.json) return statusJson(key);
   head('status', `#${fp(key)}`);
+  // The proxy is the head of the chain now — show its state first.
+  const statusPid = proxyRunning();
+  field('proxy', statusPid ? `${green(G.dot)} running · ${PROXY_HOST}:${proxyListenPort()}` : `${dim(G.ring)} stopped — start it with t proxy start`);
   field('key', mask(key));
   field('gateway', dim(GATEWAY.replace(/^https?:\/\//, '')));
 
@@ -2176,136 +2185,90 @@ function agentConfigCheck(id, cur) {
  */
 async function cmdDoctor() {
   const cur = currentKey();
-  head('doctor', cur ? `#${fp(cur)}` : 'no key installed');
+  panel('Token Harbor · doctor');
+
   const steps = [];
   const fixes = [];
-
-  if (cur) steps.push({ ok: true, label: 'current key', detail: mask(cur) });
-  else {
-    steps.push({ ok: false, label: 'current key', detail: 'none installed' });
-    fixes.push(['open t and pick 5 (Setup & Link)', 't setup']);
-  }
-
-  const v = cur ? await verifyKey(cur) : { ok: false };
-  steps.push(
-    v.ok
-      ? { ok: true, label: 'gateway', detail: `${GATEWAY.replace(/^https?:\/\//, '')} reachable · ${v.count} models` }
-      : { ok: false, label: 'gateway', detail: `no answer (${v.code || v.status})` }
-  );
-
-  const free = v.ok ? v.ids.filter((id) => id.endsWith(':free')) : [];
-  if (cur) {
-    steps.push(
-      free.length
-        ? { ok: true, label: 'free route', detail: `${free.length} available` }
-        : { ok: false, label: 'free route', detail: 'this key exposes no :free model' }
-    );
-  }
-  if (cur && free.length) {
-    const chosen = free.includes('deepseek-v4.1-flash:free') ? 'deepseek-v4.1-flash:free' : free[0];
-    const p = await gatewayProbe(cur, chosen);
-    const used = Number(p.usedPct);
-    steps.push(
-      p.ok
-        ? {
-            ok: true,
-            label: 'plan',
-            detail: `${p.plan || '?'} · ${Number.isFinite(used) ? `${Math.max(0, 100 - used)}% left` : 'allowance unknown'}${p.resets ? ` · resets ${stamp(p.resets)}` : ''}`,
-          }
-        : { ok: false, label: 'plan', detail: `no completion (${p.code || p.status})` }
-    );
-    if (!p.ok) fixes.push(['run t status to see the allowance', 't status']);
-  }
-  if (cur && !v.ok) fixes.push(['replace the key', 't set <KEY>']);
-
-  // proxy health: is the engine up, and is opencode pointed at it?
   const pid = proxyRunning();
   const pPort = proxyListenPort();
   const stats = readProxyStats();
+
+  // 1) the engine itself
   steps.push(
     pid
-      ? { ok: true, label: 'proxy', detail: `running · ${PROXY_HOST}:${pPort} · ${stats.totalRequests} req, ${stats.totalRotations} rotated` }
-      : { ok: false, soft: true, label: 'proxy', detail: 'not running — start it from Proxy Control (menu 1)' }
+      ? { ok: true, label: 'proxy engine', detail: `running on ${PROXY_HOST}:${pPort} · ${stats.totalRequests} req, ${stats.totalRotations} rotated` }
+      : { ok: false, label: 'proxy engine', detail: 'stopped — start it with t proxy start' }
   );
-  if (fs.existsSync(P.opencode)) {
-    let points = false;
-    try {
-      points = fs.readFileSync(P.opencode, 'utf8').includes(`${PROXY_HOST}:${pPort}`);
-    } catch {
-      /* unreadable config is reported below by the agent check */
-    }
+  if (!pid) fixes.push(['start the auto-rotator', 't proxy start']);
+
+  // 2) is the client pointed at the engine?
+  const hasOc = fs.existsSync(P.opencode);
+  let points = false;
+  if (hasOc) {
+    try { points = fs.readFileSync(P.opencode, 'utf8').includes(`${PROXY_HOST}:${pPort}`); } catch { /* unreadable */ }
+  }
+  steps.push(
+    !hasOc
+      ? { ok: false, label: 'opencode config', detail: 'missing — run item 5 (Setup & Link)' }
+      : points
+        ? { ok: true, label: 'opencode config', detail: 'pointed to proxy' }
+        : { ok: false, label: 'opencode config', detail: 'talking to the gateway directly' }
+  );
+  if (!hasOc || !points) fixes.push(['point every agent at the proxy', 'menu 5 (Setup & Link)']);
+
+  // 3) the key the engine is on right now
+  if (!cur) {
+    steps.push({ ok: false, label: 'active key', detail: 'none installed' });
+    fixes.push(['add a key', 't setup']);
+  } else {
+    const v = await verifyKey(cur);
     steps.push(
-      points
-        ? { ok: true, label: 'opencode → proxy', detail: `baseURL http://${PROXY_HOST}:${pPort}/v1` }
-        : { ok: false, soft: true, label: 'opencode → proxy', detail: 'talking to the gateway directly' }
+      v.ok
+        ? { ok: true, label: 'active key', detail: `valid (${shortMask(cur)})` }
+        : { ok: false, label: 'active key', detail: `rejected (${v.code || v.status})` }
     );
-    if (!points) fixes.push(['point opencode at the proxy', 't proxy start']);
+    if (!v.ok) fixes.push(['replace the active key', 't set <KEY>']);
   }
 
-  const list = await agentList();
-  const linked = list.filter((a) => a.linked && a.detected);
-  for (const a of linked) {
-    const r = agentConfigCheck(a.id, cur);
-    steps.push({ ok: r.ok, soft: !!r.soft, label: a.label || a.id, detail: r.note });
-    if (!r.ok && !r.soft) fixes.push(['link it again', `t connect ${a.id}`]);
-  }
-  if (!linked.length) steps.push({ ok: false, soft: true, label: 'AI tools', detail: 'none linked yet' });
+  // 4) enough keys to keep rotating through
+  const wallet = readWallet();
+  const health = walletHealth(wallet);
+  steps.push(
+    health.healthy > 0
+      ? { ok: true, label: 'wallet depth', detail: `sufficient (${health.healthy} healthy key${health.healthy === 1 ? '' : 's'})` }
+      : { ok: false, label: 'wallet depth', detail: `thin (${wallet.length} key${wallet.length === 1 ? '' : 's'}, none healthy)` }
+  );
+  if (health.healthy < 2) fixes.push(['add another key for headroom', 'menu 2 (My Keys) → +']);
 
+  // 5) stale copies the old manual era left behind
   const stale = countStale(buildInventory(), cur);
   steps.push(
-    stale ? { ok: false, label: 'leftovers', detail: `${stale} stale location(s)` } : { ok: true, label: 'leftovers', detail: 'none on disk' }
+    stale ? { ok: false, label: 'leftovers', detail: `${stale} stale location${stale === 1 ? '' : 's'} in logs` } : { ok: true, label: 'leftovers', detail: 'none on disk' }
   );
-  if (stale) fixes.push([`clean up ${stale} stale location(s)`, 't purge --yes']);
-
-  if (fs.existsSync(P.db)) {
-    if (runningAgents().some((r) => r.id === 'opencode')) {
-      steps.push({ ok: false, soft: true, label: 'database', detail: 'opencode is running — a purge will stop it' });
-    } else if (insideTool('opencode')) {
-      steps.push({ ok: false, soft: true, label: 'database', detail: 'you are inside opencode — purge from a plain terminal' });
-    } else {
-      steps.push({ ok: true, label: 'database', detail: 'free — nothing is holding it open' });
-    }
-  }
 
   console.log('');
   printSteps(steps);
 
-  const bad = steps.filter((s) => !s.ok && !s.soft);
+  const bad = steps.filter((s) => !s.ok);
   console.log('');
   if (!bad.length) {
-    ok('everything checks out — your tools can reach Token Harbor');
+    ok('the auto-rotator is healthy');
     return 0;
   }
   fail(`${bad.length} problem(s) found`);
+
+  console.log('');
+  console.log(`  ${dim((UNI ? '─' : '-').repeat(IN))}`);
+  console.log(`  ${dim('suggestions')}`);
   const seen = new Set();
-  const shown = [];
-  for (const f of fixes) {
-    const k = `${f[0]}|${f[1]}`;
-    if (seen.has(k)) continue;
-    seen.add(k);
-    shown.push(f);
-  }
-  const body = [];
-  if (shown.length) {
-    body.push('');
-    body.push(dim('SUGGESTIONS'));
-    for (const row of shown.slice(0, 4)) {
-      body.push(`${dim(G.to)} ${row[0]}`);
-      if (row[1]) body.push(`  ${dim(`advanced: ${row[1]}`)}`);
-    }
-  }
-  doneScreen({
-    title: 'doctor',
-    ok: false,
-    summary: `${bad.length} problem(s) found`,
-    body,
-    next: 'fix the first suggestion, then run t doctor again',
-    hints: [
-      ['t doctor', 'check every link again'],
-      ['t agents', 'see how to launch each tool'],
-    ],
-  });
-  // Clean up used to be its own menu item; it lives here now, offered in place.
+  const lines = [];
+  const push = (s) => { if (!seen.has(s)) { seen.add(s); lines.push(s); } };
+  for (const f of fixes) push(f[0]);
+  push("run t → 2 (My Keys) and press 'f' to forget dead keys.");
+  push('if agents are not responding, run item 5 (Setup & Link).');
+  for (const l of lines.slice(0, 5)) console.log(`  ${dim(G.to)} ${l}`);
+
+  // Stale keys can be cleaned up in place (this replaced the old Clean up item).
   if (stale && INTERACTIVE_MENU && OUT_TTY) {
     console.log('');
     process.stdout.write(`  ${dim('clean up now?')} ${stale} stale location(s) ${dim('[y/N]')} ${accent(G.arrow)} `);
@@ -3280,13 +3243,13 @@ async function switchFlow(entry, quotas = new Map()) {
 
   console.log('');
   doneScreen({
-    title: 'switch complete',
-    summary: `${shortMask(entry.key)} is now active${pre.exhausted ? ' · exhausted' : left === null ? '' : ` · ${left}% left`}`,
-    body: ['', `${dim('previous key')} ${shortMask(old)} ${dim('· kept in the wallet')}`],
-    next: 'open a NEW terminal so your tools pick it up',
+    title: 'manual switch complete',
+    summary: `${shortMask(entry.key)} is now the active key${pre.exhausted ? ' · exhausted' : left === null ? '' : ` · ${left}% left`}`,
+    body: ['', `${dim('previous key')} ${shortMask(old)} ${dim('· kept in the pool')}`],
+    next: 'fallback path — the proxy rotates on its own; run t proxy status',
     hints: [
-      ['t keys', 'the wallet: switch, add, remove, quotas'],
-      ['t status', 'health, allowance, free routes'],
+      ['t proxy status', 'check engine health'],
+      ['t keys', 'the pool: add, remove, quotas'],
     ],
   });
   if (INTERACTIVE_MENU && OUT_TTY) await pause();
@@ -3363,6 +3326,14 @@ async function addFlow() {
       resets: pre.probe?.resets || null,
     };
 
+    // The engine rotates on its own: adding a key is the whole job. No switch
+    // prompt — it joins the pool and gets used the moment another key runs dry.
+    if (proxyRunning()) {
+      stepGap();
+      info('added to the wallet · the proxy will rotate to it when needed.');
+      if (INTERACTIVE_MENU && OUT_TTY) await pause();
+      return { entry, quota };
+    }
     stepHead(4, 'switch to it now?');
     process.stdout.write(stepPrompt(dim('[y/N]')));
     if (await confirm()) {
@@ -3373,11 +3344,11 @@ async function addFlow() {
     stepGap();
     doneScreen({
       title: 'added to the wallet',
-      summary: `${shortMask(key)} added · not activated`,
+      summary: `${shortMask(key)} added to the pool`,
       body: nick && nick.trim() ? ['', `${dim('nickname')} ${nick.trim()}`] : [],
-      next: 'switch to it whenever you like',
+      next: 'start the engine and it rotates automatically: t proxy start',
       hints: [
-        ['t keys', 'the wallet: switch, add, remove, quotas'],
+        ['t proxy start', 'let the engine use every key'],
         ['t add', 'add another key'],
       ],
     });
@@ -3388,7 +3359,7 @@ async function addFlow() {
 
 /** Erase a stored key everywhere, then drop it from the wallet. */
 async function forgetFlow(entry) {
-  const cur = currentKey();
+  const cur = await currentOrProxyKey();
   if (entry.key === cur) {
     console.log('');
     fail('cannot forget the active key');
@@ -3424,7 +3395,7 @@ async function keyScreen(entry, quotas) {
   const q = quotas.get(current.key) || {};
   const v = await verifyKey(current.key);
   for (;;) {
-    const cur = currentKey();
+    const cur = await currentOrProxyKey();
     renderKey(current, q, v, cur);
     const line = await readLine(`  ${accent(G.arrow)} `);
     if (line === null) return 'back';
@@ -3486,15 +3457,18 @@ async function keysScreen() {
 
   // non-interactive output: a plain list, no boxes, no prompts
   if (!OUT_TTY) {
-    const entries = sortWallet(readWallet(), new Map(), currentKey());
+    const first = await currentOrProxyKey();
+    const entries = sortWallet(readWallet(), new Map(), first);
     const quotas = await fetchQuotas(entries);
-    printKeysPlain(sortWallet(readWallet(), quotas, currentKey()), quotas, currentKey());
+    const cur = await currentOrProxyKey();
+    printKeysPlain(sortWallet(readWallet(), quotas, cur), quotas, cur);
     return;
   }
 
   let quotas = null;
   for (;;) {
-    const cur = currentKey();
+    // With the engine up, the ● mirrors the key it is actually serving with.
+    const cur = await currentOrProxyKey();
     if (!quotas) quotas = await fetchQuotas(readWallet());
     const entries = sortWallet(readWallet(), quotas, cur);
     const letters = assignLetters(entries);
@@ -3526,7 +3500,7 @@ async function keysScreen() {
 
 /** One probe on menu open: keeps the wallet's numbers fresh and spots a renewal. */
 async function refreshActiveForMenu() {
-  const cur = currentKey();
+  const cur = await currentOrProxyKey();
   if (!cur) return '';
   const e = readWallet().find((x) => x.key === cur);
   const prevPct = e && Number.isFinite(e.last_used_pct) ? e.last_used_pct : null;
@@ -4082,7 +4056,7 @@ const MENU = [
   ['2', 'My Keys', 'add, remove, view quotas'],
   ['3', 'Doctor', 'check proxy & agent connections'],
   ['4', 'Backup & Restore', 'export or import your wallet'],
-  ['5', 'Setup & Link', 'configure agents (opencode, etc.)'],
+  ['5', 'Setup & Link', 'point agents at the auto-rotator'],
 ];
 
 let MENU_NOTICE = '';
@@ -4130,22 +4104,23 @@ function dashRow(mark, label, value) {
 }
 
 /** The main menu is a dashboard: proxy state on top, wallet health below. */
-function renderMenu() {
-  panel('Token Harbor · Auto-Rotator');
-
+async function renderMenu() {
+  // Resolve the live active key *first*, then draw the whole menu in one
+  // synchronous burst — so the screen never paints half a frame.
   const pid = proxyRunning();
   const port = proxyListenPort();
   const stats = readProxyStats();
+  const wallet = readWallet();
+  const { healthy, exhausted } = walletHealth(wallet);
+  const cur = await currentOrProxyKey();
+
+  panel('Token Harbor · Auto-Rotator');
   const reqs = `${dim('Requests:')} ${stats.totalRequests} ${dim('·')} ${dim('Rotations:')} ${stats.totalRotations}`;
   if (pid) {
     dashRow(green(G.dot), 'Proxy', `${bold('Running')} ${dim(`(${PROXY_HOST}:${port})`)}   ${reqs}`);
   } else {
     dashRow(red(G.ring), 'Proxy', `${red('Stopped')}   ${reqs}`);
   }
-
-  const wallet = readWallet();
-  const { healthy, exhausted } = walletHealth(wallet);
-  const cur = currentKey();
   dashRow(
     healthy > 0 ? green(G.dot) : red(G.ring),
     'Wallet',
@@ -4279,6 +4254,9 @@ function unknownInput(cmd) {
 async function setupAndLink() {
   const cur = currentKey();
   if (!cur) return cmdSetup(undefined, {});
+  // Point opencode at the proxy first — even with the engine down, so that
+  // starting it later simply works.
+  const ocFirst = applyProxyOpencode();
   let linked = [];
   try {
     linked = await cmdConnect([], { verified: true });
@@ -4287,18 +4265,18 @@ async function setupAndLink() {
     console.log('');
     warn(e.message);
   }
-  // Link first, then repoint *after* the connector had its chance to rewrite
-  // opencode.json — otherwise the linker would undo the proxy baseURL.
+  // The connector may have rewritten opencode.json; aim it back at the proxy.
   const oc = applyProxyOpencode();
   console.log('');
-  if (oc.ok && oc.created) ok(`opencode.json created → ${PROXY_BASE} · key "${PROXY_KEY}"`);
-  else if (oc.ok && oc.changed) ok(`opencode.json → ${PROXY_BASE} · key "${PROXY_KEY}"`);
-  else if (oc.ok && oc.already) info('opencode.json already points at the proxy');
+  const created = ocFirst.created || oc.created;
+  const changed = ocFirst.changed || oc.changed;
+  if (created) ok(`opencode.json created → ${PROXY_BASE} · key "${PROXY_KEY}"`);
+  else if (changed) ok(`opencode.json → ${PROXY_BASE} · key "${PROXY_KEY}"`);
+  else if (oc.already) info('opencode.json already points at the proxy');
   linkedDoneScreen(linked, 'setup & link');
-  if (!proxyRunning()) {
-    console.log('');
-    info('the proxy is not running yet — start it from Proxy Control (menu 1)');
-  }
+  console.log('');
+  if (proxyRunning()) info('agents are pointed at the proxy · the engine is running');
+  else info('agents are pointed at the proxy · start it with t proxy start');
   return 0;
 }
 
@@ -4322,7 +4300,7 @@ async function menu() {
   const pending = startUpdateCheck();
   if (pending) await Promise.race([pending, new Promise((r) => setTimeout(r, 150))]);
   for (;;) {
-    renderMenu();
+    await renderMenu();
     const line = await readLine(`  ${accent(G.arrow)} `);
     if (!TTY) process.stdout.write('\n');
     // null means the stream really ended (Ctrl-D) — the one non-keypress exit.
@@ -4452,6 +4430,46 @@ async function proxyUseKey(key) {
   } catch {
     return false;
   }
+}
+
+/** The wallet fragment the engine is using right now, or '' if it can't be read. */
+async function proxyActiveId() {
+  if (!proxyRunning()) return '';
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 400);
+    const r = await fetch(`http://${PROXY_HOST}:${proxyListenPort()}/__proxy/status`, { signal: ctrl.signal });
+    clearTimeout(timer);
+    if (r.ok) {
+      const j = await r.json();
+      if (j && typeof j.active_id === 'string' && j.active_id) return j.active_id;
+    }
+  } catch { /* the engine is not answering — fall through to its state file */ }
+  const st = proxyState() || {};
+  return typeof st.active === 'string' && st.active ? st.active : '';
+}
+
+/**
+ * The key the green ● should sit on. When the engine is up we ask it (live
+ * status first, then its state file) so the ● always mirrors the key actually
+ * serving requests. It never parks the ● on a spent key while a healthy one
+ * exists, and it persists the answer so every screen agrees. With the engine
+ * down it is simply the installed key.
+ */
+async function currentOrProxyKey() {
+  const installed = currentKey();
+  if (!proxyRunning()) return installed;
+  const entries = readWallet();
+  const id = await proxyActiveId();
+  const match = id ? entries.find((e) => e.id === id || e.key.endsWith(id)) : null;
+  let live = match ? match.key : installed;
+  const spent = (k) => { const e = entries.find((x) => x.key === k); return e ? entryExhausted(e) : false; };
+  if (spent(live)) {
+    const alt = entries.find((e) => e.key !== live && !entryExhausted(e));
+    if (alt) live = alt.key;
+  }
+  if (live && live !== installed) { try { setActiveKey(live); } catch { /* best effort */ } }
+  return live;
 }
 
 /** The active key first, then the rest of the wallet — each key once. */
@@ -4608,10 +4626,12 @@ function proxyRequest(req, res, stats) {
           markSpent(key, headerOf(upRes.headers, 'x-th-free-resets'));
           if (nextKey) {
             if (stats) { stats.totalRotations++; saveProxyStats(stats); }
-            // Move the green ●: the active key (config.json) becomes the key the
-            // engine is now using, so My Keys shows it the moment it re-reads.
+            // Move the green ●: record the new active key both in config.json
+            // (the pointer every screen reads) and in the engine's own state
+            // file, so My Keys can fetch it live even mid-rotation.
             PROXY_ACTIVE = null;
             setActiveKey(nextKey);
+            writeProxyState({ active: fragOf(nextKey) });
           }
           proxyLog(`${method} ${url} → 429 (key: ${proxyKeyMask(key)})${nextKey ? ` rotating to ${proxyKeyMask(nextKey)}` : ''}`);
           // Rotate at once: the body is already buffered, so there is nothing
@@ -4671,6 +4691,7 @@ function runProxyServer() {
         ok: true, pid: process.pid, port: PROXY_PORT, uptime: Math.round(process.uptime()),
         keys: proxyRing().length, spent: PROXY_SPENT.size,
         active: proxyKeyMask(PROXY_ACTIVE || currentKey()),
+        active_id: fragOf(PROXY_ACTIVE || currentKey() || ''),
         requests: stats.totalRequests, rotations: stats.totalRotations,
       }));
       return;
@@ -4689,8 +4710,9 @@ function runProxyServer() {
           }
           PROXY_ACTIVE = key;
           PROXY_SPENT.delete(key);
+          writeProxyState({ active: fragOf(key) });
           res.writeHead(200, { 'content-type': 'application/json' });
-          res.end(JSON.stringify({ ok: true, active: proxyKeyMask(key) }));
+          res.end(JSON.stringify({ ok: true, active: proxyKeyMask(key), active_id: fragOf(key) }));
         } catch {
           res.writeHead(400, { 'content-type': 'application/json' });
           res.end(JSON.stringify({ ok: false, error: 'bad body' }));
@@ -4721,7 +4743,7 @@ function runProxyServer() {
   server.listen(PROXY_PORT, PROXY_HOST, () => {
     fs.mkdirSync(path.dirname(P.proxyPid), { recursive: true });
     fs.writeFileSync(P.proxyPid, `${process.pid}\n`, { mode: 0o600 });
-    writeProxyState({ pid: process.pid, host: PROXY_HOST, port: PROXY_PORT, upstream: GATEWAY, started: Date.now() });
+    writeProxyState({ pid: process.pid, host: PROXY_HOST, port: PROXY_PORT, upstream: GATEWAY, started: Date.now(), active: fragOf(PROXY_ACTIVE || currentKey() || '') });
     proxyLog(`listening ${PROXY_HOST}:${PROXY_PORT} -> ${GATEWAY}`);
   });
   const shutdown = () => {
@@ -5269,7 +5291,11 @@ function parseArgs(argv) {
 function helpShort() {
   head('key manager', 'the menu is all you need');
   console.log('');
-  console.log(`  ${pad(accent('t'), 4)}  ${dim('open the menu')}   ${dim(`${G.back} this is all you need`)}`);
+  // The auto-rotator comes first: it is the tool now.
+  console.log(`  ${pad(accent('t proxy start'), 16)} ${dim('start the auto-rotator (127.0.0.1:8080)')}`);
+  console.log(`  ${pad(accent('t proxy status'), 16)} ${dim('check engine health')}`);
+  console.log('');
+  console.log(`  ${pad(accent('t'), 4)}  ${dim('open the menu')}   ${dim(`${G.back} run everything from here`)}`);
   console.log(`  ${pad(accent('h'), 4)}  ${dim('this page')}`);
   console.log(`  ${pad(accent('u'), 4)}  ${dim('update to the latest version')}`);
   console.log(`  ${pad(accent('q'), 4)}  ${dim('quit')}`);
@@ -5287,42 +5313,44 @@ function usage(all = false) {
   if (!all) return helpShort();
   head('key manager', 'every command');
   const rows = [
+    ['the auto-rotator', [
+      ['t proxy start', 'start the engine on 127.0.0.1:8080'],
+      ['t proxy status', 'check engine health'],
+      ['t proxy watch', 'follow requests live — status, key, latency'],
+      ['t proxy stop', 'stop it and restore the configs'],
+    ]],
     ['the menu', [
       ['t', 'open the menu — just pick a number'],
-      ['t setup [KEY]', 'the whole first run in one pass'],
-      ['t doctor', 'check every link in the chain'],
+      ['t setup [KEY]', 'first run: install a key, point the tools at the engine'],
+      ['t doctor', 'check the auto-rotator and every link'],
     ]],
     ['everyday', [
-      ['t status [--json]', 'health, allowance, free routes'],
-      ['t keys', 'the wallet: switch, add, remove, quotas'],
+      ['t status [--json]', 'proxy state, key health, allowance'],
+      ['t keys', 'the pool: add, remove, quotas'],
       ['t models [--all]', 'what the key can use'],
       ['t usage [--json]', 'allowance numbers only'],
     ]],
     ['tools', [
       ['t agents [--all] [--json]', 'what is installed and linked'],
-      ['t connect [id…]', 'wire the key into every tool'],
+      ['t connect [id…]', 'wire the tools into the proxy'],
       ['t restart', 'stop running tools so they reload'],
       ['t test-glyphs', 'check your terminal renders every glyph'],
     ]],
-    ['keys', [
+    ['advanced / fallback', [
+      ['t add', 'add a key to the pool'],
+      ['t switch', 'pick a key to use directly — rarely needed when the proxy runs'],
+      ['t remove', 'drop a key from the pool'],
       ['t check <KEY>', 'test a key, change nothing'],
       ['t set <KEY>', 'install a key, keep the old one'],
       ['t rotate <KEY>', 'test, install, erase the old everywhere'],
       ['t purge', 'stop opencode, erase stale keys, verify'],
       ['t verify', 'exit 1 if a stale key survives'],
       ['t audit', 'where every key lives'],
-      ['t add | switch | remove', 'wallet: add a key, or pick one to act on'],
     ]],
     ['backup', [
       ['t backup', 'export or import your wallet (menu 4)'],
       ['t export [path]', 'write a plaintext backup of the wallet'],
       ['t import <path>', 'merge keys from a backup file'],
-    ]],
-    ['proxy', [
-      ['t proxy start', 'local rotating proxy on 127.0.0.1:8080'],
-      ['t proxy stop', 'stop it and restore opencode.json'],
-      ['t proxy status', 'is it up, requests served, where it reads keys'],
-      ['t proxy watch', 'follow requests live — status, key, latency'],
     ]],
     ['maintenance', [
       ['t update', 'download and install the latest version'],
