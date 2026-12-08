@@ -134,19 +134,26 @@ download_one() {
 
 main() {
   # ── platform detection ────────────────────────────────────────────────
-  local bin_dir
+  local bin_dir is_termux=0
   if [ -n "${PREFIX:-}" ] && [[ "$PREFIX" == *com.termux* ]]; then
     bin_dir="$PREFIX/bin"                       # Termux
+    is_termux=1
   else
     bin_dir="$HOME/.tokenharbor/bin"            # Linux / macOS
   fi
 
-  # rc file the user actually sources
-  local rc_file rc_name
-  case "${SHELL:-}" in
-    *zsh) rc_file="$HOME/.zshrc" ;;
-    *)    rc_file="$HOME/.bashrc" ;;
-  esac
+  # rc file the user actually sources + the restart hint
+  local rc_file rc_name restart_msg
+  if [[ "${SHELL:-}" == *zsh* ]] || [ -f "$HOME/.zshrc" ]; then
+    rc_file="$HOME/.zshrc"
+    restart_msg="(or restart your terminal)"
+  elif [ "$is_termux" = 1 ]; then
+    rc_file="$HOME/.bashrc"
+    restart_msg="(or restart Termux)"
+  else
+    rc_file="$HOME/.bashrc"
+    restart_msg="(or restart your terminal)"
+  fi
   rc_name="$(basename "$rc_file")"
 
   # ── require Node.js 22+ ───────────────────────────────────────────────
@@ -195,7 +202,6 @@ main() {
     [ "$BAR_TOTAL" -gt 0 ] || BAR_TOTAL="$BAR_DONE"
     render_bar 100 "$BAR_TOTAL" "$BAR_TOTAL" "$BAR_SPEED"
     printf '\n'
-    printf '  %s Download complete\n' "${C_GREEN}✓${C_RESET}"
   else
     rm -f "$key_tmp" "$doc_tmp"
     printf '\n  download failed — nothing changed\n'
@@ -223,7 +229,13 @@ main() {
     printf '\n# tokenharbor key manager\nexport PATH="%s:$PATH"\n' "$bin_dir" >> "$rc_file"
   fi
 
-  printf '\xe2\x9c\x93 installed · run: source ~/%s && t\n' "$rc_name"
+  printf '\n'
+  printf '  %s\n' "${C_BOLD}${C_GREEN}✓ Installed successfully!${C_RESET}"
+  printf '\n'
+  printf '  To use it now, run:\n'
+  printf '    %s\n' "${C_BOLD}${C_CYAN}source ~/${rc_name} && t${C_RESET}"
+  printf '\n'
+  printf '  %s\n' "${C_DIM}${restart_msg}${C_RESET}"
 }
 
 main "$@"

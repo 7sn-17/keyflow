@@ -162,7 +162,6 @@ function Install-ThKey {
     if ($script:BarTotal -le 0) { $script:BarTotal = $script:BarDone }
     Show-Bar 100 $script:BarTotal $script:BarTotal $script:BarSpeed
     Write-Host ''
-    Write-Host ('  ' + [char]0x2713 + ' Download complete')
 
     Move-Item -Force $keyTmp (Join-Path $BinDir 'th-key')
     Move-Item -Force $docTmp (Join-Path $RootDir 'TH-KEY.md')
@@ -181,7 +180,11 @@ function Install-ThKey {
         [Environment]::SetEnvironmentVariable('Path', $newPath, 'User')
     }
 
-    Write-Host '✓ installed · open a new PowerShell window and run: t'
+    Write-Host ''
+    Write-Host ('  ' + [char]0x2713 + ' Installed successfully!') -ForegroundColor Green
+    Write-Host ''
+    Write-Host '  To use it, open a new PowerShell window and run:'
+    Write-Host '    t'
 }
 
 Install-ThKey
