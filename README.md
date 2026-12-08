@@ -4,9 +4,9 @@
 ![runtime](https://img.shields.io/badge/runtime-Node.js%2022%2B-green)
 ![license](https://img.shields.io/badge/license-MIT-lightgrey)
 
-Manage multiple Token Harbor keys from a beautiful terminal menu. Switch keys,
-track live quotas, and erase stale keys from every file, log, and the opencode
-database — all from one screen.
+Manage multiple Token Harbor keys from a beautiful terminal menu. Run a local
+auto-rotating proxy, switch keys, track live quotas, and erase stale keys from
+every file, log, and the opencode database — all from one screen.
 
 ---
 
@@ -55,7 +55,7 @@ cd tokenharbor-key
 - **Multi-key wallet** — store many keys, switch in one step. The old key is
   erased from every file, log, and the opencode database on switch — nothing
   left behind.
-- **Backup & restore** — menu item 7 exports the whole wallet to one plaintext
+- **Backup & restore** — menu item 4 exports the whole wallet to one plaintext
   JSON file — with a loud warning to keep it private — and imports keys back,
   merging additively and never overwriting the active key. On Android it uses
   the system file picker; elsewhere it searches common folders for a backup, or
@@ -68,10 +68,15 @@ cd tokenharbor-key
   Continue, Aider, OpenClaw, pi, omp, Hermes, Qwen Code, CodeBuddy.
 - **Automatic shutdown** — when you switch keys while opencode is running, it
   offers to stop it, scrub the database, and restart it.
-- **Local rotating proxy (beta)** — `t proxy start` runs an OpenAI-compatible
-  proxy on `127.0.0.1:8080` that spreads traffic across the wallet. A 429 marks
-  that key spent and retries the same request with the next healthy key, piping
-  the stream straight through. `t proxy stop` restores `opencode.json`.
+- **Local rotating proxy** — `t proxy start` runs an OpenAI-compatible proxy on
+  `127.0.0.1:8080` that spreads traffic across the wallet. A 429 marks that key
+  spent and retries the same request with the next healthy key, piping the stream
+  straight through. The dashboard shows lifetime request/rotation counters, and
+  every attempt is logged to `~/.tokenharbor/proxy.log`. `t proxy stop` restores
+  `opencode.json`.
+- **Proxy-centric dashboard** — the main menu shows proxy state, request counts,
+  and wallet health at a glance, with Doctor checking the proxy and each agent's
+  connection.
 
 ## Screenshots
 
@@ -86,12 +91,13 @@ cd tokenharbor-key
 t          # open the menu — that's all you need
 ```
 
-Inside the menu you can type a number `1-7`, or any command name (with or
-without the leading `t`). The menu uses the same dispatcher as the shell, so
-every subcommand — current or future — works inside the menu automatically.
+The menu is a dashboard: proxy status and request counters on top, wallet health
+below. Type a number `1-5`, or any command name (with or without the leading
+`t`). The menu uses the same dispatcher as the shell, so every subcommand —
+current or future — works inside the menu automatically.
 
 Direct subcommands are listed under `t help --all` (for example
-`t proxy start` — the local rotating proxy, in beta).
+`t proxy start` — the local rotating proxy).
 
 ## What it touches
 

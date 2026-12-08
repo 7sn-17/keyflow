@@ -15,24 +15,30 @@ the menu itself) can call the same code.
 ## Menu
 
 ```
-  Token Harbor · key manager                  thk_live_lds…ktFE #9c9d10acfe
-  ──────────────────────────────────────────────────────────────────────────
+  ╭──────────────────────────────────────────────────────────────╮
+  │  Token Harbor · Auto-Rotator                                 │
+  ╰──────────────────────────────────────────────────────────────╯
+  Proxy    ● Running (127.0.0.1:8080)   Requests: 142 (3 rotated)
+  Wallet   5 keys (2 healthy, 3 exhausted)   Active: thk_live_…K-n5
+  ──────────────────────────────────────────────────────────────
 
-  1  Set up this machine    key → verify → install → link tools
-  2  Status & models        health, allowance, what it unlocks
-  3  My keys                switch, add, remove, quotas
-  4  Link & restart tools   wire the key in, then reload
-  5  Clean up               purge stale keys, verify
-  6  Doctor                 check every link in the chain
-  7  Backup & restore       export or import your wallet
+   1  Proxy Control        start, stop, or view proxy stats
+   2  My Keys              add, remove, view quotas
+   3  Doctor               check proxy & agent connections
+   4  Backup & Restore     export or import your wallet
+   5  Setup & Link         configure agents (opencode, etc.)
 
-  h  Help                   every command, one page
-  q  Quit
+  ──────────────────────────────────────────────────────────────
+   h  Help     q  Quit
+
   ❯
 ```
 
-The menu stays short — seven items, one sub-menu behind 7. The
-longer tail lives behind `h` and `t help --all`.
+The menu is a dashboard. **Proxy** shows whether the engine is up, the listener,
+and the lifetime request/rotation counters (from
+`~/.tokenharbor/proxy-stats.json`). **Wallet** counts keys as healthy or
+exhausted from their last known allowance — the same number the wallet list
+shows. The longer command tail lives behind `h` and `t help --all`.
 
 Inside the menu you can type a **number** or **any command name** — with or
 without the leading `t`. The menu uses the **same dispatcher as the shell**, so
@@ -40,7 +46,7 @@ every subcommand — current or future — works inside the menu automatically,
 with nothing to keep in sync:
 
 ```
-  3                 run that menu item
+  2                 run that menu item
   status            run the status command
   t status          the same thing
   verify            run it, then come straight back to the menu
@@ -51,6 +57,22 @@ with nothing to keep in sync:
 There is no list of command names in the menu code: whatever `t <cmd>` accepts
 on the command line is accepted at the prompt. If you add a subcommand
 tomorrow, it is reachable from the menu the same day.
+
+### Menu items
+
+- **1 Proxy Control** — stopped: offers to start; running: shows the live
+  counters and offers stop or restart.
+- **2 My Keys** — the wallet: add/remove/rename and per-key quotas. Manual
+  switching is still there (`s` on a key), but when the proxy is running it asks
+  first: `! Proxy is running. It rotates automatically. Switch manually anyway?
+  [y/N]`.
+- **3 Doctor** — every link in the chain, now including **proxy** (is it
+  running?) and **opencode → proxy** (is it pointed at it?). Clean up is no
+  longer its own item: when stale keys are found, Doctor offers to purge them in
+  place (the CLI equivalent is still `t purge`).
+- **4 Backup & Restore** — export or import the wallet.
+- **5 Setup & Link** — (re)writes the agent configs and points `opencode.json` at
+  the proxy. It does **not** start the proxy; that is Proxy Control's job.
 
 Nothing exits the process while you are in the menu — a command runs, prints,
 and the menu comes back. Single letters still work as shortcuts: `s` status,
@@ -81,7 +103,7 @@ action the menu waits for **Enter** before redrawing, so you can read the output
 instead of watching it scroll past. `h` shows the short help page; `t help --all`
 lists every subcommand with its flags.
 
-## 1 — Set up this machine (the whole first run)
+## Setup (the whole first run)
 
 ```
   Token Harbor · setup                                   key → tools → restart
@@ -109,7 +131,7 @@ t setup --dry-run             # preview only; links and restarts nothing
 
 `setup` is safe to re-run: with a working key it never asks for one again.
 
-## 2 — Status & models
+## Status & models
 
 ```
   Token Harbor · status                                    #9c9d10acfe
@@ -130,7 +152,7 @@ t setup --dry-run             # preview only; links and restarts nothing
 `t status --json` prints the same facts as JSON (including `left_pct`), and
 `t models --all` lists every route, not just the free ones.
 
-## 3 — My keys (the wallet)
+## My keys (the wallet)
 
 `~/.tokenharbor/keys.json` (mode `0600`) holds one entry per key you own:
 
@@ -219,7 +241,7 @@ When the active key's recorded usage was ≥95% before its reset time and is now
 This happens on demand, when you open the tool. There is no daemon, no polling
 and no background check — if `t` is not open, nothing happens.
 
-## 4 — Link & restart tools
+## Linking tools
 
 Detects AI tools two ways — the config directory *and* the binary on `PATH` —
 then hands them to the official linker with the key **pinned** to the one `t`
@@ -291,7 +313,7 @@ When you switch keys from inside opencode, the tool offers to close that session
 too (after the switch is complete, with a 2-second delay so you see the
 confirmation). Answer `Y` to close it now, or exit and reopen opencode yourself.
 
-## 5 — Clean up
+## Clean up
 
 Erases every non-current key from configs, shell rc, shell history, agent logs
 and the opencode SQLite store. Two things make it safe:
@@ -323,10 +345,12 @@ t purge --dry-run        # show what would change, touch nothing
 t purge --force          # scrub even while opencode runs (you have been warned)
 ```
 
-## 6 — Doctor
+## Doctor
 
 Answers “why isn’t this working?” in one pass — key, gateway, free route, plan,
-every linked tool’s config, leftover keys, and whether the database is held open.
+proxy health (is it running? is opencode pointed at it?), every linked tool’s
+config, leftover keys, and whether the database is held open. When stale keys
+are found, Doctor offers to clean them up in place.
 
 ```
   Token Harbor · doctor                                    #9c9d10acfe
@@ -336,6 +360,8 @@ every linked tool’s config, leftover keys, and whether the database is held op
   ✓  gateway             tokenharbor.ai reachable · 95 models
   ✓  free route          4 available
   ✓  plan                free · 88% left · resets 2026-12-14 17:36 UTC
+  ✓  proxy               running · 127.0.0.1:8080 · 142 req, 3 rotated
+  ✓  opencode → proxy    baseURL http://127.0.0.1:8080/v1
   ✓  Claude Code         configured
   ✓  opencode            configured
   ✗  Codex CLI           not configured for Token Harbor
@@ -345,7 +371,7 @@ every linked tool’s config, leftover keys, and whether the database is held op
   ✗ 1 problem(s) found
 
   SUGGESTIONS
-    → open t and pick 4 (Link & restart tools)
+    → link it again
       advanced: t connect codex
 ```
 
@@ -354,7 +380,7 @@ works as a one-line health check.
 
 ## Backup and restore
 
-Menu item **7** exports the whole wallet to one plaintext JSON file, or imports
+Menu item **4** exports the whole wallet to one plaintext JSON file, or imports
 keys from one. Direct subcommands for scripts are `t export [path]` and
 `t import <path>`.
 
@@ -443,7 +469,7 @@ input, so scripts never hang.
 | `t rotate <KEY>` | check + install + purge + verify — the full replacement |
 | `t purge` | erase stale keys (stops opencode first; gated on the current key) |
 | `t verify` | exit 1 if any key other than the current one survives |
-| `t backup` | export or import the wallet (menu 7) |
+| `t backup` | export or import the wallet (menu 4) |
 | `t export [path]` | write a plaintext backup of the wallet |
 | `t import <path>` | merge keys from a backup file into the wallet |
 | `t update` | download and install the latest version |
@@ -470,7 +496,7 @@ that `IN_TTY`/`OUT_TTY` are true.
 ## Typical run
 
 ```bash
-t                              # menu → 3 → paste the new key → Enter
+t                              # menu → 2 → + → paste the new key → Enter
 ```
 
 Or non-interactively:
@@ -502,9 +528,9 @@ live):
 
 - `~/.tokenharbor/keys.json` — every key you own, active and inactive
 
-The local proxy (beta) adds its own non-secret state:
+The local proxy adds its own non-secret state:
 
-- `~/.tokenharbor/proxy.json`, `proxy.pid`, `proxy.log`
+- `~/.tokenharbor/proxy.json`, `proxy.pid`, `proxy-stats.json`, `proxy.log`
 - `~/.config/opencode/opencode.json.proxy.bak` — the config from before the proxy
 
 Erased on `purge`:
@@ -533,11 +559,11 @@ x-th-free-resets: 2026-12-15T08:23:38Z
 `used_pct` is an integer, so `0` means “under 1%”. Nothing is cached — two
 `t status` runs are two live calls.
 
-## Local proxy (beta)
+## Local proxy
 
 `t proxy start` runs a small OpenAI-compatible proxy on `127.0.0.1:8080` so one
-client can spread its traffic across the whole wallet. It is backend-only for
-now — it is deliberately **not** in the interactive menu.
+client can spread its traffic across the whole wallet. It is the first menu
+item: **1 Proxy Control** (start, stop, restart, stats).
 
 - Requests are forwarded to the gateway with the **active** key; the response is
   piped straight back, so streamed (`text/event-stream`) replies arrive chunk by
@@ -554,8 +580,27 @@ now — it is deliberately **not** in the interactive menu.
 - `t proxy stop` kills the engine, restores `opencode.json` from the backup,
   restarts opencode, and releases the wake-lock.
 
-State lives in `~/.tokenharbor/proxy.json` + `proxy.pid`; the request log is
-`~/.tokenharbor/proxy.log`. `TH_PROXY_PORT` overrides the port (tests use it).
+### Request tracking
+
+The engine keeps two lifetime counters — **requests** and **rotations** — and
+writes them to `~/.tokenharbor/proxy-stats.json` (on every request and on stop).
+The dashboard and `t proxy status` read them:
+
+```
+requests  142 total · 3 rotated
+log       ~/.tokenharbor/proxy.log
+```
+
+Every attempt is one line in `~/.tokenharbor/proxy.log`, in the wallet's short
+form:
+
+```
+[2026-12-08T22:14:03.512Z] POST /v1/chat/completions → 429 (key: …AAAA) rotating to …BBBB
+[2026-12-08T22:14:03.614Z] POST /v1/chat/completions → 200 (key: …BBBB)
+```
+
+State lives in `~/.tokenharbor/proxy.json` + `proxy.pid`; `TH_PROXY_PORT`
+overrides the port (tests use it).
 
 ## Safety model
 
