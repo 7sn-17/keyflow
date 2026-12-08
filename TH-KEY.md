@@ -607,8 +607,13 @@ are derived from the real terminal width, so the borders always close.
   `· added to the wallet · the proxy will rotate to it when needed.` — there is
   no switch prompt, because the engine will reach for it on its own. With the
   engine stopped, add suggests `t proxy start`.
+- **Tool calling:** the whole body is buffered before forwarding, so payloads
+  with `tools`/`functions` are forwarded byte-for-byte — and replayed unchanged
+  when a 429 rotates to the next key. Multiple agents can call at once (async
+  I/O, one upstream request each), and each buffered body is released the moment
+  its response finishes.
 - **Timeouts:** if the gateway accepts the connection but never answers, the
-  engine aborts at `TH_PROXY_TIMEOUT_MS` (default 30s) and returns
+  engine aborts at `TH_PROXY_TIMEOUT_MS` (default 60s) and returns
   `504 Gateway Timeout` — it never waits forever. A socket that dies mid-stream
   is closed quietly and the engine keeps serving the next request.
 - **All keys spent:** the client gets a clean, explicit JSON error OpenCode can
@@ -619,15 +624,26 @@ are derived from the real terminal width, so the borders always close.
   reading yet counts as full), toned green ≥ 50%, yellow ≥ 20%, red below. Six
   keys at 5% can no longer read as a full tank. The second line names the split:
   `(5 active, 3 exhausted)`.
+- **Universal agent setup:** `t proxy start` (and **menu 5 Setup & Link**)
+  detect **every installed agent** and point it at the engine — baseURL
+  `http://127.0.0.1:8080/v1`, key `proxy`. opencode gets its provider rewritten;
+  every other agent’s config is rewritten field by field (JSON) or with the same
+  rules for text configs (YAML/TOML/`.env`): any `tokenharbor.ai` URL becomes the
+  proxy base, any `thk_…`/`{env:TOKENHARBOR_API_KEY}` key becomes `proxy`. The
+  list covers opencode, Claude Code, Codex, CodeBuddy, Continue, Aider, Goose,
+  Crush, Qwen Code, OpenClaw, omp, Hermes, pi, Zed and more; anything not
+  installed shows `○ (not installed)`.
+- **Progressive output:** `t proxy start` / `t proxy stop` render as a centred
+  header over a `[1] engine → [2] configuration → [3] ready` flow — `✓` for
+  success, `·` for neutral — with the actionable hints aligned at the foot.
 - **Zero-config:** if `~/.config/opencode/opencode.json` does not exist,
   `t proxy start` creates it already pointed at the proxy (and `t proxy stop`
   removes the file it invented). The original is backed up to
   `opencode.json.proxy.bak` **once** — repeated starts never overwrite it.
-- `t proxy start` rewrites the `tokenharbor` provider to
-  `baseURL http://127.0.0.1:8080/v1` with the placeholder key `proxy`, restarts
-  the opencode service if it is running, and holds a Termux wake-lock.
-- `t proxy stop` kills the engine, restores (or removes) `opencode.json`,
-  restarts opencode, and releases the wake-lock.
+- `t proxy start` restarts the opencode service if it is running and holds a
+  Termux wake-lock. `t proxy stop` kills the engine, restores `opencode.json`
+  (and every other agent config it changed, from its `.proxy.bak`), restarts
+  opencode, and releases the wake-lock.
 
 ### Request tracking
 

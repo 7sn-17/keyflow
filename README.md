@@ -76,8 +76,12 @@ cd tokenharbor-key
   `127.0.0.1:8080` that spreads traffic across the wallet. The request body is
   buffered, a 429 marks that key spent and retries the identical request with the
   next healthy key in milliseconds, and the stream is piped straight through. A
-  stuck upstream gets a clean `504`, a mid-stream drop never crashes the engine,
-  and when every key is spent the client gets a tidy `quota_exceeded` JSON error.
+  stuck upstream gets a clean `504`, tool-calling payloads (`tools`/`functions`)
+  forward byte-for-byte and replay unchanged on rotation, many agents can call at
+  once, and when every key is spent the client gets a tidy `quota_exceeded` JSON
+  error. `t proxy start` points **every detected agent** — not just opencode — at
+  the engine (baseURL `127.0.0.1:8080/v1`, key `proxy`) and prints a
+  `[1] engine → [2] configuration → [3] ready` step flow; menu 5 does the same.
   Zero-config: a missing `opencode.json` is created for you. Proxy Control and
   `t proxy status` open with a centred title and render as cards (STATUS ·
   TRAFFIC · WALLET HEALTH · ROUTING PIPELINE) joined by flow arrows, sized to the

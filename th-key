@@ -64,7 +64,7 @@ const { execFileSync } = require('node:child_process');
 
 const HOME = os.homedir();
 const GATEWAY = (process.env.TOKENHARBOR_GATEWAY || 'https://tokenharbor.ai').replace(/\/+$/, '');
-const VERSION = '1.4.1';
+const VERSION = '1.4.2';
 
 // Piping into `head`/`less` closes stdout early; that is not an error.
 for (const stream of [process.stdout, process.stderr]) {
@@ -110,7 +110,7 @@ const PROXY_KEY = 'proxy'; // the placeholder opencode sends; the real key is in
 const PROXY_URL = `http://${PROXY_HOST}:${PROXY_PORT}`;
 const PROXY_BASE = `${PROXY_URL}/v1`;
 // How long the engine waits for the gateway to answer before giving up (504).
-const PROXY_TIMEOUT_MS = Math.max(100, Number(process.env.TH_PROXY_TIMEOUT_MS) || 30_000);
+const PROXY_TIMEOUT_MS = Math.max(100, Number(process.env.TH_PROXY_TIMEOUT_MS) || 60_000);
 // Written to opencode.json.proxy.bak when *we* created opencode.json, so `stop`
 // knows to remove the file it invented instead of restoring a stranger's config.
 const PROXY_BAK_CREATED = '__th_proxy_created_config__';
@@ -517,6 +517,12 @@ function stepGap() {
 
 function stepPrompt(text) {
   return `${' '.repeat(STEP.indent)}${dim(G.vbar)}${' '.repeat(STEP_DROP - 1)}${txt(text)} ${accent(G.arrow)} `;
+}
+
+/** A final line flush at the current step's content column — no spine. */
+function stepEnd(text) {
+  const col = STEP.indent + STEP_DROP;
+  for (const line of wrapAnsi(txt(text), Math.max(12, IN - col))) console.log(`${' '.repeat(col)}${line}`);
 }
 
 /** Greedy word wrap, ANSI-aware, for the narrow end of the terminal range. */
@@ -1857,21 +1863,26 @@ function restartOpencodeDaemon() {
  * service restart is the safe, non-destructive alternative to closing the TUI.
  * Returns 'restarted' | 'failed' | 'idle' | 'absent' | 'disabled'.
  */
-async function applyOpencodeRestart(what = 'new key') {
+async function applyOpencodeRestart(what = 'new key', opts = {}) {
+  const quiet = !!opts.quiet; // caller prints the result as a step line
   if (process.env.TH_NO_OPENCODE_RESTART === '1') return 'disabled';
   // Harnesses are isolated: never touch a real daemon unless a test opts in.
   if (process.env.TH_TEST === '1' && process.env.TH_OPENCODE_RESTART !== '1') return 'disabled';
   if (!onPath('opencode')) return 'absent';
   if (!opencodeIsRunning()) return 'idle';
 
-  console.log('');
-  console.log(`  ${dim(G.idle)} ${dim(`restarting opencode service to apply the ${what}…`)}`);
+  if (!quiet) {
+    console.log('');
+    console.log(`  ${dim(G.idle)} ${dim(`restarting opencode service to apply the ${what}…`)}`);
+  }
   if (await restartOpencodeDaemon()) {
-    ok(`opencode service restarted · ${what} is active`);
+    if (!quiet) ok(`opencode service restarted · ${what} is active`);
     return 'restarted';
   }
-  warn('could not restart opencode service automatically');
-  console.log(`  ${accent(G.to)} ${dim(`exit and reopen opencode to use the ${what}`)}`);
+  if (!quiet) {
+    warn('could not restart opencode service automatically');
+    console.log(`  ${accent(G.to)} ${dim(`exit and reopen opencode to use the ${what}`)}`);
+  }
   return 'failed';
 }
 
@@ -2310,7 +2321,7 @@ const AGENT_PATHS = {
   aider: ['.aider.conf.yml', '.aider'],
   openclaw: ['.openclaw'],
   pi: ['.pi'],
-  omp: ['.omp'],
+  omp: ['.omp', '.config/omp'],
   hermes: ['.hermes'],
   'qwen-code': ['.qwen'],
   goose: ['.config/goose'],
@@ -2320,6 +2331,13 @@ const AGENT_PATHS = {
   'open-webui': ['.open-webui'],
   cursor: ['.cursor'],
   'cherry-studio': ['.config/CherryStudio'],
+  cline: ['.cline', '.config/cline'],
+  chatbox: ['.chatbox', '.config/chatbox'],
+  lobechat: ['.config/lobehub', '.lobechat'],
+  n8n: ['.n8n', '.config/n8n'],
+  dify: ['.dify'],
+  openhands: ['.openhands'],
+  langflow: ['.langflow'],
 };
 
 const AGENT_BINS = {
@@ -2342,18 +2360,30 @@ const AGENT_BINS = {
 // prove a tool is wired up rather than merely present.
 const AGENT_CONFIG = {
   opencode: ['.config/opencode/opencode.json', '.config/opencode/opencode.jsonc'],
-  'claude-code': ['.claude/settings.json'],
-  codex: ['.codex/config.toml'],
+  'claude-code': ['.claude/settings.json', '.config/claude/settings.json'],
+  codex: ['.codex/config.toml', '.codex/config.json'],
   codebuddy: ['.codebuddy/settings.json'],
-  continue: ['.continue/config.json'],
-  aider: ['.aider.conf.yml'],
-  pi: ['.pi/agent/models.json'],
-  'qwen-code': ['.qwen/settings.json'],
+  continue: ['.continue/config.json', '.continue/config.yaml'],
+  aider: ['.aider.conf.yml', '.aider.conf.yaml', '.aider/config.json'],
+  pi: ['.pi/agent/models.json', '.pi/config.json'],
+  'qwen-code': ['.qwen/settings.json', '.qwen/.env', '.qwen/config.json'],
   openclaw: ['.openclaw/config.json'],
-  omp: ['.omp/config.json'],
+  omp: ['.omp/config.json', '.config/omp/config.json'],
   hermes: ['.hermes/config.json'],
-  goose: ['.config/goose/config.yaml'],
+  goose: ['.config/goose/config.yaml', '.config/goose/config.json'],
   crush: ['.config/crush/crush.json'],
+  zed: ['.config/zed/settings.json', '.config/zed/settings.jsonc'],
+  'kilo-code': ['.config/kilo/settings.json', '.config/kilo/config.json'],
+  'open-webui': ['.open-webui/config.json', '.open-webui/.env'],
+  'cherry-studio': ['.config/CherryStudio/config.json'],
+  cline: ['.cline/config.json', '.config/cline/config.json'],
+  cursor: ['.cursor/mcp.json', '.cursor/settings.json'],
+  chatbox: ['.chatbox/config.json', '.config/chatbox/config.json'],
+  lobechat: ['.config/lobehub/config.json', '.lobechat/config.json'],
+  n8n: ['.n8n/config.json', '.config/n8n/config.json'],
+  dify: ['.dify/config.json'],
+  openhands: ['.openhands/config.json'],
+  langflow: ['.langflow/config.json'],
 };
 
 function onPath(cmd) {
@@ -4254,29 +4284,17 @@ function unknownInput(cmd) {
 async function setupAndLink() {
   const cur = currentKey();
   if (!cur) return cmdSetup(undefined, {});
-  // Point opencode at the proxy first — even with the engine down, so that
-  // starting it later simply works.
-  const ocFirst = applyProxyOpencode();
-  let linked = [];
-  try {
-    linked = await cmdConnect([], { verified: true });
-  } catch (e) {
-    if (!(e instanceof UserError)) throw e;
-    console.log('');
-    warn(e.message);
-  }
-  // The connector may have rewritten opencode.json; aim it back at the proxy.
-  const oc = applyProxyOpencode();
-  console.log('');
-  const created = ocFirst.created || oc.created;
-  const changed = ocFirst.changed || oc.changed;
-  if (created) ok(`opencode.json created → ${PROXY_BASE} · key "${PROXY_KEY}"`);
-  else if (changed) ok(`opencode.json → ${PROXY_BASE} · key "${PROXY_KEY}"`);
-  else if (oc.already) info('opencode.json already points at the proxy');
-  linkedDoneScreen(linked, 'setup & link');
-  console.log('');
-  if (proxyRunning()) info('agents are pointed at the proxy · the engine is running');
-  else info('agents are pointed at the proxy · start it with t proxy start');
+  // Point every detected agent at the engine — even with it down, so starting
+  // it later simply works. Same work as `t proxy start`, so the two agree.
+  centeredTitle('setup & link');
+  stepHead(1, 'agents');
+  const agents = await configureAgentsForProxy();
+  for (const a of agents) stepLine(agentProxyStep(a));
+  stepGap();
+  stepHead(2, 'ready');
+  stepEnd(proxyRunning()
+    ? `${green(G.ok)} every agent points at the running engine`
+    : `${green(G.ok)} every agent points at the proxy — start it with t proxy start`);
   return 0;
 }
 
@@ -4584,8 +4602,13 @@ function proxyRequest(req, res, stats) {
   req.on('end', () => { ended = true; });
   const bodyReady = () => (ended ? Promise.resolve() : new Promise((r) => { req.once('end', r); req.once('error', r); }));
 
-  // A client that vanishes is not an error worth crashing over.
+  // A client that vanishes is not an error worth crashing over. On completion
+  // the buffered body is released at once — big tool-calling payloads must not
+  // linger once the request is done.
   res.on('error', () => { /* the socket is gone; nothing left to say */ });
+  const freeBody = () => { try { chunks.length = 0; } catch { /* already gone */ } };
+  res.on('finish', freeBody);
+  res.on('close', freeBody);
 
   if (stats) { stats.totalRequests++; saveProxyStats(stats); }
 
@@ -4884,6 +4907,137 @@ function restoreProxyOpencode() {
   }
 }
 
+// ------------------------------------------------------- universal agent setup
+// Point every detected agent at the engine: baseURL http://127.0.0.1:8080/v1,
+// key "proxy". JSON configs are rewritten field by field; YAML/TOML and other
+// text configs get the same, conservative regex rewrite. Non-opencode files are
+// backed up once (.proxy.bak) and listed in the engine state so `proxy stop`
+// can put them back.
+
+const PROXY_AGENT_CORE = [
+  'opencode', 'claude-code', 'codex', 'codebuddy', 'continue', 'aider',
+  'goose', 'crush', 'qwen-code', 'openclaw', 'omp', 'hermes', 'pi', 'zed',
+];
+
+/** Replace gateway URLs and token fields with the proxy, inside a parsed JSON tree. */
+function proxyRewriteJsonValue(node) {
+  let changed = false;
+  const gwRe = /^https?:\/\/[^\s]*tokenharbor\.ai/i;
+  const visit = (obj) => {
+    if (Array.isArray(obj)) { obj.forEach(visit); return; }
+    if (!obj || typeof obj !== 'object') return;
+    for (const [k, v] of Object.entries(obj)) {
+      if (typeof v === 'string') {
+        if (gwRe.test(v)) {
+          obj[k] = v.replace(/^https?:\/\/[^\s]*tokenharbor\.ai[^\s]*/i, PROXY_BASE);
+          changed = true;
+        } else if (/key|token|secret/i.test(k) && (/^thk_[a-z]+_/.test(v) || v === '{env:TOKENHARBOR_API_KEY}' || v === PROXY_KEY)) {
+          if (v !== PROXY_KEY) { obj[k] = PROXY_KEY; changed = true; }
+        }
+      } else visit(v);
+    }
+  };
+  visit(node);
+  return changed;
+}
+
+/** The same rewrite for text configs (YAML/TOML/…), conservative on the URL. */
+function proxyRewriteText(text) {
+  return String(text)
+    .replace(/https?:\/\/[^\s"'`]*tokenharbor\.ai[^\s"'`]*/gi, (m) => (/\/v1$/.test(m) ? PROXY_BASE : PROXY_BASE.replace(/\/v1$/, '')))
+    .replace(/\{env:TOKENHARBOR_API_KEY\}/g, PROXY_KEY)
+    .replace(/\bthk_[a-z]+_[A-Za-z0-9_-]{6,}\b/g, PROXY_KEY);
+}
+
+/** Files this run has pointed at the proxy (so `stop` can put them back). */
+function proxiedFiles() {
+  const st = proxyState() || {};
+  return Array.isArray(st.proxied) ? st.proxied : [];
+}
+function rememberProxied(file) {
+  const list = proxiedFiles();
+  if (!list.includes(file)) writeProxyState({ proxied: [...list, file] });
+}
+
+/** Configure one agent's config file for the proxy; returns a status string. */
+function configureAgentFile(id) {
+  if (id === 'opencode') {
+    const r = applyProxyOpencode();
+    if (!r.ok) return r.reason === 'absent' ? 'absent' : 'skipped';
+    return r.created ? 'created' : r.changed ? 'configured' : 'already';
+  }
+  const file = agentConfigFile(id);
+  if (!file || !fs.existsSync(file)) return 'absent';
+  let before;
+  try { before = fs.readFileSync(file, 'utf8'); } catch { return 'unreadable'; }
+  let out;
+  if (/\.jsonc?$/.test(file)) {
+    let json;
+    try { json = JSON.parse(before); } catch { return 'unparsable'; }
+    out = proxyRewriteJsonValue(json) ? `${JSON.stringify(json, null, 2)}\n` : before;
+  } else {
+    out = proxyRewriteText(before);
+  }
+  if (out === before) return 'already';
+  try {
+    const bak = `${file}.proxy.bak`;
+    if (!fs.existsSync(bak)) { fs.writeFileSync(bak, before, { mode: 0o600 }); fs.chmodSync(bak, 0o600); }
+    fs.writeFileSync(file, out, { mode: 0o600 });
+    fs.chmodSync(file, 0o600);
+    rememberProxied(file);
+    return 'configured';
+  } catch {
+    return 'skipped';
+  }
+}
+
+/** Put back every non-opencode agent file this run pointed at the proxy. */
+function restoreProxiedAgents(list) {
+  let n = 0;
+  for (const file of list || []) {
+    const bak = `${file}.proxy.bak`;
+    if (!fs.existsSync(bak)) continue;
+    try { fs.copyFileSync(bak, file); fs.unlinkSync(bak); n++; } catch { /* best effort */ }
+  }
+  return n;
+}
+
+/** Every named agent, configured for the proxy, detected ones first. */
+async function configureAgentsForProxy() {
+  const list = await agentList();
+  const byId = new Map(list.map((a) => [a.id, a]));
+  const rows = [];
+  for (const a of list.filter((x) => x.detected)) {
+    rows.push({ id: a.id, detected: true, status: configureAgentFile(a.id) });
+  }
+  for (const id of PROXY_AGENT_CORE) {
+    if (rows.some((r) => r.id === id)) continue;
+    if (byId.get(id) && byId.get(id).detected) continue;
+    rows.push({ id, detected: false, status: 'absent' });
+  }
+  rows.sort((x, y) => {
+    if (x.detected !== y.detected) return x.detected ? -1 : 1;
+    if (x.id === 'opencode') return -1;
+    if (y.id === 'opencode') return 1;
+    return x.id.localeCompare(y.id);
+  });
+  const CAP = 8;
+  const shown = rows.slice(0, CAP);
+  if (rows.length > shown.length) shown.push({ id: `+${rows.length - shown.length} more`, detected: false, status: 'more' });
+  return shown;
+}
+
+/** One step line describing an agent's proxy state. */
+function agentProxyStep(r) {
+  if (r.status === 'more') return `${dim(G.idle)} ${r.id} agent(s) not shown`;
+  if (!r.detected) return `${dim(G.ring)} ${r.id} ${dim('(not installed)')}`;
+  if (r.status === 'configured' || r.status === 'created') return `${green(G.ok)} ${r.id} → proxy`;
+  if (r.status === 'already') return `${green(G.ok)} ${r.id} → proxy ${dim('(already)')}`;
+  if (r.status === 'absent') return `${dim(G.ring)} ${r.id} ${dim('(no config file yet)')}`;
+  if (r.status === 'unparsable' || r.status === 'unreadable') return `${yellow('!')} ${r.id} ${dim(`(${r.status})`)}`;
+  return `${dim(G.idle)} ${r.id} ${dim(`(${r.status})`)}`;
+}
+
 function wakeLock(on) {
   const cmd = on ? 'termux-wake-lock' : 'termux-wake-unlock';
   if (!onPath(cmd)) return false;
@@ -4897,56 +5051,84 @@ function fmtDur(sec) {
   return `${Math.floor(m / 60)}h ${m % 60}m`;
 }
 
+/** The result of a quiet restart attempt, as one step line. */
+function restartStepLine(status) {
+  if (status === 'restarted') return `${green(G.ok)} opencode service restarted`;
+  if (status === 'idle') return `${dim(G.idle)} opencode is not running — it reads the config at launch`;
+  if (status === 'absent') return `${dim(G.idle)} opencode not installed — nothing to restart`;
+  if (status === 'failed') return `${yellow('!')} could not restart opencode — reopen it to pick up the config`;
+  return null;
+}
+
 async function cmdProxyStart() {
-  head('proxy', `${PROXY_HOST}:${PROXY_PORT}`);
   if (!currentKey() && !readWallet().length) throw new UserError('no key installed — run `t setup` first');
-  console.log('');
+  centeredTitle('proxy start');
+
+  // [1] engine — bring the listener up
+  stepHead(1, 'engine');
   const was = proxyRunning();
   if (was) {
-    info(`proxy already listening · pid ${was}`);
+    stepLine(`${dim(G.idle)} already listening on ${accent(PROXY_URL)} ${dim(`(pid ${was})`)}`);
   } else {
     const pid = await spawnProxyServer();
     if (!pid) throw new UserError(`could not start the proxy on ${PROXY_HOST}:${PROXY_PORT} — is the port busy?`);
-    ok(`proxy listening on ${accent(PROXY_URL)}`);
-    info(`forwarding to ${GATEWAY} · keys from the wallet`);
+    stepLine(`${green(G.ok)} listening on ${accent(PROXY_URL)}`);
+    stepLine(`${green(G.ok)} forwarding to ${dim(GATEWAY)}`);
   }
-  const oc = applyProxyOpencode();
-  if (!oc.ok) {
-    warn(`opencode.json left alone (${oc.reason})`);
-  } else if (oc.created) {
-    ok(`opencode.json created → ${PROXY_BASE} · key "${PROXY_KEY}"`);
-  } else if (oc.changed) {
-    ok(`opencode.json → ${PROXY_BASE} · key "${PROXY_KEY}"`);
-  } else if (oc.already) {
-    info('opencode.json already points at the proxy');
-  }
+  stepGap();
+
+  // [2] configuration — point every detected agent at the engine
+  stepHead(2, 'configuration');
+  const agents = await configureAgentsForProxy();
+  for (const a of agents) stepLine(agentProxyStep(a));
   wakeLock(true);
-  await applyOpencodeRestart('proxy config');
+  const line = restartStepLine(await applyOpencodeRestart('proxy config', { quiet: true }));
+  if (line) stepLine(line);
+  stepGap();
+
+  // [3] ready
+  stepHead(3, 'ready');
+  stepEnd(`${green(G.ok)} proxy is up · chat requests now rotate across your keys`);
+  const col = STEP.indent + STEP_DROP;
   console.log('');
-  next('proxy is up · chat requests now rotate across your keys', 't proxy status · t proxy stop');
+  console.log(`${' '.repeat(col)}${accent(pad('t proxy status', 17))}${dim('view live stats')}`);
+  console.log(`${' '.repeat(col)}${accent(pad('t proxy stop', 17))}${dim('stop the engine')}`);
   return 0;
 }
 
 async function cmdProxyStop() {
-  head('proxy', 'stop');
-  console.log('');
+  centeredTitle('proxy stop');
+  const proxied = proxiedFiles(); // read before the state file is removed below
+
+  // [1] engine — stop the listener
+  stepHead(1, 'engine');
   const pid = proxyRunning();
   if (pid) {
-    if (stopProcess(pid)) ok(`proxy stopped · pid ${pid}`);
-    else fail(`could not stop proxy · pid ${pid}`);
+    if (stopProcess(pid)) stepLine(`${green(G.ok)} proxy stopped ${dim(`(pid ${pid})`)}`);
+    else stepLine(`${yellow('!')} could not stop proxy ${dim(`(pid ${pid})`)}`);
   } else {
-    info('proxy is not running');
+    stepLine(`${dim(G.idle)} proxy is not running`);
   }
   try { fs.rmSync(P.proxyPid, { force: true }); } catch { /* gone */ }
   try { fs.rmSync(P.proxyState, { force: true }); } catch { /* gone */ }
+  stepGap();
+
+  // [2] configuration — put the client back on the gateway
+  stepHead(2, 'configuration');
   const r = restoreProxyOpencode();
-  if (r.restored && r.removed) ok('opencode.json removed (the proxy had created it)');
-  else if (r.restored) ok('opencode.json restored from backup');
-  else info('no opencode.json backup to restore');
+  if (r.restored && r.removed) stepLine(`${green(G.ok)} opencode.json removed (the proxy had created it)`);
+  else if (r.restored) stepLine(`${green(G.ok)} opencode.json restored from backup`);
+  else stepLine(`${dim(G.idle)} no opencode.json backup to restore`);
+  const restored = restoreProxiedAgents(proxied);
+  if (restored) stepLine(`${green(G.ok)} ${restored} other agent config${restored === 1 ? '' : 's'} restored`);
   wakeLock(false);
-  await applyOpencodeRestart('gateway config');
-  console.log('');
-  next('opencode is back on the gateway directly');
+  const line = restartStepLine(await applyOpencodeRestart('gateway config', { quiet: true }));
+  if (line) stepLine(line);
+  stepGap();
+
+  // [3] ready
+  stepHead(3, 'ready');
+  stepEnd(`${green(G.ok)} opencode is back on the gateway directly`);
   return 0;
 }
 
