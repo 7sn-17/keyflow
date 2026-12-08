@@ -24,13 +24,15 @@ the menu itself) can call the same code.
   4  Link & restart tools   wire the key in, then reload
   5  Clean up               purge stale keys, verify
   6  Doctor                 check every link in the chain
+  7  Backup & restore       export or import your wallet
+     tip: saves directly to your phone's Downloads folder
 
   h  Help                   every command, one page
   q  Quit
   ❯
 ```
 
-The menu stays six lines — no per-item tips, no sub-menus to memorise. The
+The menu stays short — seven items, one sub-menu behind 7. The
 longer tail lives behind `h` and `t help --all`.
 
 Inside the menu you can type a **number** or **any command name** — with or
@@ -57,6 +59,8 @@ and the menu comes back. Single letters still work as shortcuts: `s` status,
 `r` restart. They are consulted *after* the dispatcher, so a real subcommand can
 never be shadowed by one. After an action the menu waits for **Enter** before
 redrawing, so you can read the output instead of watching it scroll past.
+Completion screens inside the menu pause for Enter; the same commands run from
+the shell exit immediately.
 
 Short messages **inside** a flow — “that key is already in the wallet”, a
 refusal, a key the gateway rejects — also hold the screen with
@@ -327,6 +331,35 @@ every linked tool’s config, leftover keys, and whether the database is held op
 Exit code is 0 when everything is fine, 1 when something needs attention, so it
 works as a one-line health check.
 
+## Backup and restore
+
+Menu item **7** exports the whole wallet to one plaintext JSON file, or imports
+keys from one. Direct subcommands for scripts are `t export [path]` and
+`t import <path>`.
+
+**Export** writes `tokenharbor-backup-YYYYMMDD.json` to the phone's Downloads
+(`~/storage/downloads`) when Termux storage is set up, else `~/Downloads`, else
+`$HOME`. It prints the path, then offers to share the file on Termux with
+Termux:API. There is **no encryption and no passphrase** — the file holds the
+full, unmasked keys in plaintext, so keep it private and never upload it to a
+public place. The file is written atomically at mode `0600`.
+
+**Import** merges keys into `~/.tokenharbor/keys.json` — it never overwrites the
+active key and never removes an existing one. It accepts the export format
+(`{version, exported_at, keys}`) and a bare array of entries. Before writing it
+copies the wallet to `keys.json.bak.<unix_ts>` (mode `0600`); a repeat import
+adds nothing and leaves the wallet byte-identical. Sources, in order: the
+Android file picker (Termux:API), a single `tokenharbor-backup-*.json` found in
+Downloads (or a numbered list if there are several), or a manual path.
+
+On Termux without the Termux:API add-on, both flows offer a setup wizard: it
+opens the F-Droid APK page
+(`https://f-droid.org/repo/com.termux.api_1002.apk`), waits for you to install
+it, then runs `pkg install termux-api -y`. Decline and the flow continues with
+the filesystem-only fallback. On Linux, macOS and Windows there is no wizard —
+`t export` writes to `~/Downloads` (or `$HOME`) and `t import <path>` reads the
+file you name.
+
 ## What gets written (before it is written)
 
 Every write shows a masked, line-level preview and asks once:
@@ -386,6 +419,9 @@ input, so scripts never hang.
 | `t rotate <KEY>` | check + install + purge + verify — the full replacement |
 | `t purge` | erase stale keys (stops opencode first; gated on the current key) |
 | `t verify` | exit 1 if any key other than the current one survives |
+| `t backup` | export or import the wallet (menu 7) |
+| `t export [path]` | write a plaintext backup of the wallet |
+| `t import <path>` | merge keys from a backup file into the wallet |
 | `t help [--all]` | the short page / every command |
 
 Flags: `--dry-run` `--yes` `--force` `--connect` `--keep-old` `--no-history`

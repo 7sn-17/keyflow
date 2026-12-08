@@ -2827,6 +2827,7 @@ async function switchFlow(entry, quotas = new Map()) {
       ['t status', 'health, allowance, free routes'],
     ],
   });
+  if (INTERACTIVE_MENU && OUT_TTY) await pause();
   await offerSessionClose();
   return 'switch';
 }
@@ -2909,6 +2910,7 @@ async function addFlow() {
         ['t add', 'add another key'],
       ],
     });
+    if (INTERACTIVE_MENU && OUT_TTY) await pause();
     return { entry, quota };
   }
 }
@@ -3062,6 +3064,340 @@ async function refreshActiveForMenu() {
   return notice;
 }
 
+// --------------------------------------------------------- backup & restore
+
+const isTermux = (process.env.PREFIX || '').includes('com.termux');
+
+/** Is the Termux:API add-on installed (its CLI helpers on PATH)? */
+function hasTermuxAPI() {
+  if (!isTermux) return false;
+  const bin = path.join(process.env.PREFIX, 'bin');
+  return fs.existsSync(path.join(bin, 'termux-share')) ||
+         fs.existsSync(path.join(bin, 'termux-storage-get'));
+}
+
+/** Where a backup should live: phone Downloads, else ~/Downloads, else $HOME. */
+function getBackupDir() {
+  if (isTermux && fs.existsSync(path.join(HOME, 'storage', 'downloads')))
+    return path.join(HOME, 'storage', 'downloads');
+  if (fs.existsSync(path.join(HOME, 'Downloads')))
+    return path.join(HOME, 'Downloads');
+  return HOME;
+}
+
+function backupFilename(d = new Date()) {
+  const p = (n) => String(n).padStart(2, '0');
+  return `tokenharbor-backup-${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}.json`;
+}
+
+function backupPayload() {
+  return {
+    version: 1,
+    exported_at: new Date().toISOString(),
+    keys: readWallet().map((e) => ({
+      id: e.id, label: e.label, key: e.key,
+      last_used_pct: e.last_used_pct, last_reset: e.last_reset, last_checked: e.last_checked,
+    })),
+  };
+}
+
+/** Atomic 0600 write: temp file in the same directory, then rename. */
+function writeSecretFile(file, text) {
+  const tmp = `${file}.tmp`;
+  fs.writeFileSync(tmp, text, { encoding: 'utf8', mode: 0o600 });
+  try { fs.chmodSync(tmp, 0o600); } catch { /* best effort */ }
+  fs.renameSync(tmp, file);
+}
+
+/**
+ * Offer the Termux:API setup wizard when it is needed. Returns
+ * 'ready' (API usable), 'fallback' (carry on without it) or 'cancel'.
+ */
+async function ensureTermuxApi() {
+  if (!isTermux || hasTermuxAPI()) return 'ready';
+  if (!IN_TTY || !OUT_TTY) {
+    warn('Termux:API missing (run: pkg install termux-api)');
+    return 'fallback';
+  }
+
+  console.log('');
+  warn('Termux:API is not installed');
+  console.log(`    ${dim('sharing and the file picker need the Termux:API add-on.')}`);
+  console.log('');
+  process.stdout.write(`    ${dim('set it up now?')} ${dim('[Y/n]')} ${accent(G.arrow)} `);
+  const a = await readLine('');
+  const setup = a !== null && (a.trim() === '' || /^y/i.test(a.trim()));
+  if (!setup) {
+    console.log(`  ${dim('· continuing without Termux:API features')}`);
+    return 'fallback';
+  }
+
+  const url = 'https://f-droid.org/repo/com.termux.api_1002.apk';
+  try {
+    const { spawn } = require('node:child_process');
+    if (fs.existsSync(path.join(process.env.PREFIX, 'bin', 'termux-open-url')))
+      spawn('termux-open-url', [url], { detached: true, stdio: 'ignore' }).unref();
+    else
+      spawn('am', ['start', '-a', 'android.intent.action.VIEW', '-d', url], { detached: true, stdio: 'ignore' }).unref();
+  } catch { /* nothing we can do */ }
+  console.log(`  ${dim('· opening F-Droid in your browser…')}`);
+  console.log('');
+  console.log(`    ${bold('STEP 1')}  install the APK in your browser`);
+  console.log(`    ${bold('STEP 2')}  come back here and press Enter`);
+  console.log(`    ${bold('STEP 3')}  the tool will install the CLI package for you`);
+  console.log('');
+  process.stdout.write(`    ${dim('press Enter to continue')} ${accent(G.arrow)} `);
+  await readLine('');
+
+  try {
+    const { spawnSync } = require('node:child_process');
+    spawnSync('pkg', ['install', 'termux-api', '-y'], { stdio: 'inherit' });
+  } catch { /* pkg missing or failed; fall through to the re-check */ }
+
+  if (hasTermuxAPI()) {
+    ok('Termux:API is ready');
+    await nap(800);
+    return 'ready';
+  }
+  console.log('');
+  warn('Termux:API still not detected');
+  console.log(`      ${dim('make sure the APK is installed and the package finished')}`);
+  process.stdout.write(`      ${dim('continue without these features?')} ${dim('[Y/n]')} ${accent(G.arrow)} `);
+  const b = await readLine('');
+  const keepGoing = b !== null && (b.trim() === '' || /^y/i.test(b.trim()));
+  return keepGoing ? 'fallback' : 'cancel';
+}
+
+/** Write a plaintext backup of the whole wallet. */
+async function exportWallet(targetPath) {
+  const wizard = await ensureTermuxApi();
+  if (wizard === 'cancel') return 0;
+
+  const full = targetPath ? path.resolve(targetPath) : path.join(getBackupDir(), backupFilename());
+  const dir = path.dirname(full);
+
+  console.log('');
+  const wLines = [
+    ...wrapAnsi('this file contains your keys in PLAINTEXT.', IN - 4),
+    ...wrapAnsi('keep it private. do not upload it to public places.', IN - 4),
+  ];
+  console.log(`  ${yellow(UNI ? '⚠' : '[!]')} ${dim(wLines[0])}`);
+  for (const l of wLines.slice(1)) console.log(`    ${dim(l)}`);
+  console.log('');
+
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.accessSync(dir, fs.constants.W_OK);
+  } catch {
+    fail(`cannot write to ${dir}`);
+    console.log(`    ${dim(`try a path under ${HOME}`)}`);
+    if (OUT_TTY) await holdPrompt();
+    return 0;
+  }
+
+  const payload = backupPayload();
+  try {
+    writeSecretFile(full, `${JSON.stringify(payload, null, 2)}\n`);
+  } catch (e) {
+    try { fs.unlinkSync(`${full}.tmp`); } catch { /* already gone */ }
+    fail(`write failed: ${e.message}`);
+    if (OUT_TTY) await holdPrompt();
+    return 0;
+  }
+  ok(`exported ${payload.keys.length} key(s) to ${full}`);
+
+  if (isTermux && hasTermuxAPI()) {
+    console.log('');
+    process.stdout.write(`  ${dim('share this file now? (Drive, WhatsApp, …)')} ${dim('[y/N]')} ${accent(G.arrow)} `);
+    const a = await readLine('');
+    if (a !== null && /^y/i.test(a.trim())) {
+      try {
+        const { spawn } = require('node:child_process');
+        spawn('termux-share', ['-a', 'send', full], { detached: true, stdio: 'ignore' }).unref();
+      } catch { /* nothing we can do */ }
+    }
+  } else if (isTermux && !hasTermuxAPI()) {
+    console.log(`  ${dim('· tip: install Termux:API to share the file directly')}`);
+  }
+
+  if (OUT_TTY) await pause();
+  return 0;
+}
+
+/** Read a backup file, validate it, and merge its keys into the wallet. */
+async function mergeBackup(source) {
+  let text;
+  try {
+    text = fs.readFileSync(source, 'utf8');
+  } catch {
+    fail('file not found');
+    if (OUT_TTY) await holdPrompt();
+    return 0;
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    fail('not a valid wallet backup file (invalid JSON)');
+    if (OUT_TTY) await holdPrompt();
+    return 0;
+  }
+
+  const arr = Array.isArray(parsed) ? parsed : (parsed && Array.isArray(parsed.keys) ? parsed.keys : null);
+  const good = Array.isArray(arr) && arr.every((e) => e && typeof e.key === 'string' && e.key.startsWith('thk_live_'));
+  if (!good) {
+    fail('not a valid wallet backup file (bad structure)');
+    if (OUT_TTY) await holdPrompt();
+    return 0;
+  }
+
+  const keysFile = P.keysFile;
+  try { fs.mkdirSync(path.dirname(keysFile), { recursive: true }); } catch { /* exists */ }
+  const exists = fs.existsSync(keysFile);
+  let current = [];
+  if (exists) {
+    try {
+      const j = JSON.parse(fs.readFileSync(keysFile, 'utf8'));
+      if (!Array.isArray(j)) throw new Error('not an array');
+      current = j;
+    } catch {
+      fail('wallet is corrupted, aborting import');
+      console.log(`    ${dim('open t keys to inspect the wallet')}`);
+      if (OUT_TTY) await holdPrompt();
+      return 0;
+    }
+  }
+
+  const active = currentKey();
+  const have = new Set(current.filter((e) => e && typeof e.key === 'string').map((e) => e.key));
+  const added = [];
+  for (const e of arr) {
+    if (have.has(e.key)) continue;
+    have.add(e.key);
+    added.push({ id: fragOf(e.key), label: null, key: e.key, last_used_pct: null, last_reset: null, last_checked: null });
+  }
+  const already = arr.length - added.length;
+
+  // A no-op import never rewrites the file, so a repeat import is byte-identical.
+  if (!added.length) {
+    ok(`imported 0 key(s), ${already} already present`);
+    console.log(`  ${dim('· active key unchanged')}`);
+    if (OUT_TTY) await pause();
+    return 0;
+  }
+
+  const bak = `${keysFile}.bak.${Math.floor(Date.now() / 1000)}`;
+  if (exists) {
+    try {
+      fs.writeFileSync(bak, fs.readFileSync(keysFile), { encoding: 'utf8', mode: 0o600 });
+      fs.chmodSync(bak, 0o600);
+    } catch {
+      fail('could not back up the wallet, aborting import');
+      if (OUT_TTY) await holdPrompt();
+      return 0;
+    }
+  }
+
+  try {
+    writeWallet([...current, ...added]);
+  } catch (e) {
+    if (exists) { try { fs.copyFileSync(bak, keysFile); } catch { /* restore failed */ } }
+    fail('write failed, wallet unchanged');
+    if (OUT_TTY) await holdPrompt();
+    return 0;
+  }
+
+  ok(`imported ${added.length} key(s), ${already} already present`);
+  console.log(`  ${dim('· active key unchanged')}`);
+  if (OUT_TTY) await pause();
+  return 0;
+}
+
+/** Pick a backup to import (Android picker → Downloads search → manual path). */
+async function importWallet(sourceArg) {
+  if (!sourceArg && !OUT_TTY) {
+    fail('usage: t import <path>');
+    return 1;
+  }
+  const wizard = await ensureTermuxApi();
+  if (wizard === 'cancel') return 0;
+
+  let source = sourceArg ? path.resolve(sourceArg) : null;
+
+  if (!source && isTermux && hasTermuxAPI()) {
+    process.stdout.write(`  ${dim('open file picker to select your backup?')} ${dim('[Y/n]')} ${accent(G.arrow)} `);
+    const a = await readLine('');
+    if (a === null || a.trim() === '' || /^y/i.test(a.trim())) {
+      const tmpPath = path.join(HOME, 'tokenharbor-import.json');
+      try { fs.unlinkSync(tmpPath); } catch { /* none */ }
+      try {
+        const { spawnSync } = require('node:child_process');
+        spawnSync('termux-storage-get', [tmpPath], { stdio: 'inherit' });
+      } catch { /* picker unavailable */ }
+      if (!fs.existsSync(tmpPath)) {
+        console.log(`  ${dim('· import cancelled')}`);
+        if (OUT_TTY) await holdPrompt();
+        return 0;
+      }
+      source = tmpPath;
+    }
+  }
+
+  if (!source) {
+    const dir = getBackupDir();
+    let files = [];
+    try { files = fs.readdirSync(dir).filter((f) => /^tokenharbor-backup-\d{8}\.json$/.test(f)).sort(); } catch { /* no dir */ }
+    if (files.length === 1) {
+      console.log(`  ${dim('found:')} ${files[0]}`);
+      process.stdout.write(`  ${dim('import this file?')} ${dim('[Y/n]')} ${accent(G.arrow)} `);
+      const a = await readLine('');
+      if (a === null || a.trim() === '' || /^y/i.test(a.trim())) source = path.join(dir, files[0]);
+    } else if (files.length > 1) {
+      console.log('');
+      files.forEach((f, i) => console.log(`  ${accent(String(i + 1))}  ${f}`));
+      console.log('');
+      process.stdout.write(`  ${dim('pick a number')} ${accent(G.arrow)} `);
+      const a = await readLine('');
+      const i = Number(String(a || '').trim()) - 1;
+      if (i >= 0 && i < files.length) source = path.join(dir, files[i]);
+    }
+  }
+
+  if (!source) {
+    process.stdout.write(`  ${dim('file path')} ${accent(G.arrow)} `);
+    const a = await readLine('');
+    if (a === null || !a.trim()) {
+      console.log(`  ${dim('· import cancelled')}`);
+      if (OUT_TTY) await holdPrompt();
+      return 0;
+    }
+    source = path.resolve(a.trim());
+  }
+
+  return mergeBackup(source);
+}
+
+/** Menu 7: export or import the wallet. */
+async function backupScreen() {
+  for (;;) {
+    panel('Token Harbor · backup & restore');
+    console.log('');
+    console.log(`  ${accent('1')}  ${pad('export wallet', 22)} ${dim('save a plaintext backup to Downloads')}`);
+    console.log(`  ${accent('2')}  ${pad('import wallet', 22)} ${dim('load a backup from Downloads')}`);
+    console.log(`  ${accent('q')}  back`);
+    console.log('');
+    const line = await readLine(`  ${accent(G.arrow)} `);
+    if (line === null) return 0;
+    const c = line.trim().toLowerCase();
+    if (!c) continue;
+    if (['q', 'back', '0'].includes(c)) return 0;
+    if (c === '1') { await exportWallet(); continue; }
+    if (c === '2') { await importWallet(); continue; }
+    await hold('warn', `no option "${c}" — 1, 2 or q`);
+  }
+}
+
 // --------------------------------------------------------------------- menu
 
 const MENU = [
@@ -3071,9 +3407,14 @@ const MENU = [
   ['4', 'Link & restart tools', 'wire the key in, then reload'],
   ['5', 'Clean up', 'purge stale keys, verify'],
   ['6', 'Doctor', 'check every link in the chain'],
+  ['7', 'Backup & restore', 'export or import your wallet'],
 ];
 
 let MENU_NOTICE = '';
+// True once the interactive menu has taken over. Completions reached from the
+// menu pause for Enter so they can be read; the same commands run as a shell
+// subcommand (t add, t switch) do not.
+let INTERACTIVE_MENU = false;
 
 function renderMenu() {
   const k = currentKey();
@@ -3082,6 +3423,7 @@ function renderMenu() {
   console.log('');
   for (const [n, label, hint] of MENU) {
     console.log(`  ${accent(bold(n))}  ${pad(txt(label), 22)} ${dim(txt(hint))}`);
+    if (n === '7') console.log(`     ${dim("tip: saves directly to your phone's Downloads folder")}`);
   }
   console.log('');
   console.log(`  ${accent(bold('h'))}  ${pad('Help', 22)} ${dim('every command, one page')}`);
@@ -3091,7 +3433,7 @@ function renderMenu() {
 /** Give the output room to breathe before the menu redraws over it. */
 async function pause() {
   if (!TTY) return;
-  process.stdout.write(`\n  ${dim('press Enter to return')} `);
+  process.stdout.write(`\n  ${dim('press Enter to return')} ${accent(G.arrow)} `);
   await readLine('');
 }
 
@@ -3182,7 +3524,7 @@ const MENU_ALIASES = {
 };
 
 /** Menu numbers map to the same commands the CLI uses. */
-const MENU_ITEM = { '1': 'setup', '2': 'status', '3': 'keys', '6': 'doctor' };
+const MENU_ITEM = { '1': 'setup', '2': 'status', '3': 'keys', '6': 'doctor', '7': 'backup' };
 
 function unknownInput(cmd) {
   console.log(`  ${yellow('!')} unknown "${cmd}"`);
@@ -3211,6 +3553,7 @@ async function runMenuItem(n) {
 }
 
 async function menu() {
+  INTERACTIVE_MENU = true;
   // one probe: keeps the wallet's numbers current and spots a renewal
   MENU_NOTICE = await refreshActiveForMenu();
   for (;;) {
@@ -3231,7 +3574,7 @@ async function menu() {
 
     let acted = true;
     try {
-      if (/^[1-6]$/.test(word)) {
+      if (/^[1-7]$/.test(word)) {
         await runMenuItem(word);
       } else if (word === 'h' || word === '?') {
         helpShort();
@@ -3332,6 +3675,11 @@ function usage(all = false) {
       ['t audit', 'where every key lives'],
       ['t add | switch | remove', 'wallet: add a key, or pick one to act on'],
     ]],
+    ['backup', [
+      ['t backup', 'export or import your wallet (menu 7)'],
+      ['t export [path]', 'write a plaintext backup of the wallet'],
+      ['t import <path>', 'merge keys from a backup file'],
+    ]],
   ];
   for (const [g, list] of rows) {
     group(g);
@@ -3403,6 +3751,12 @@ async function dispatch(cmd, args, flags) {
       return await cmdPurge(args, flags);
     case 'verify':
       return cmdVerify();
+    case 'backup':
+      return await backupScreen();
+    case 'export':
+      return await exportWallet(args[0]);
+    case 'import':
+      return await importWallet(args[0]);
     case 'test-glyphs':
       return cmdTestGlyphs();
     case undefined:
@@ -3422,7 +3776,7 @@ async function dispatch(cmd, args, flags) {
 async function main() {
   const argv = process.argv.slice(2);
   if (argv.length === 1 && (argv[0] === '--version' || argv[0] === '-v')) {
-    console.log('1.0.1');
+    console.log('1.1.0');
     return 0;
   }
   // Safety net for automated runs: with TH_TEST set, refuse to operate on the
