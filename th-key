@@ -63,7 +63,7 @@ const { execFileSync } = require('node:child_process');
 
 const HOME = os.homedir();
 const GATEWAY = (process.env.TOKENHARBOR_GATEWAY || 'https://tokenharbor.ai').replace(/\/+$/, '');
-const VERSION = '1.2.4';
+const VERSION = '1.2.5';
 
 // Piping into `head`/`less` closes stdout early; that is not an error.
 for (const stream of [process.stdout, process.stderr]) {
@@ -1591,6 +1591,66 @@ async function offerSessionClose() {
   return true;
 }
 
+const OPENCODE_RESTART_TIMEOUT = 10_000;
+
+/** `opencode` on PATH AND at least one opencode process alive. */
+function opencodeIsRunning() {
+  if (!onPath('opencode')) return false;
+  return !!insideTool('opencode') || runningAgents().some((r) => r.id === 'opencode');
+}
+
+/** Restart the daemon; resolves true only on a clean exit within the timeout. */
+function restartOpencodeDaemon() {
+  return new Promise((resolve) => {
+    const { spawn } = require('node:child_process');
+    let child;
+    try {
+      child = spawn('opencode', ['service', 'restart'], { stdio: 'ignore' });
+    } catch {
+      return resolve(false);
+    }
+    let settled = false;
+    let timer = null;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve(value);
+    };
+    timer = setTimeout(() => {
+      try {
+        child.kill('SIGKILL');
+      } catch {}
+      finish(false);
+    }, OPENCODE_RESTART_TIMEOUT);
+    child.on('error', () => finish(false));
+    child.on('exit', (code) => finish(code === 0));
+  });
+}
+
+/**
+ * Point the opencode daemon at the freshly written key. It caches the key, so a
+ * service restart is the safe, non-destructive alternative to closing the TUI.
+ * Returns 'restarted' | 'failed' | 'idle' | 'absent' | 'disabled'.
+ */
+async function applyOpencodeRestart() {
+  if (process.env.TH_NO_OPENCODE_RESTART === '1') return 'disabled';
+  // Harnesses are isolated: never touch a real daemon unless a test opts in.
+  if (process.env.TH_TEST === '1' && process.env.TH_OPENCODE_RESTART !== '1') return 'disabled';
+  if (!onPath('opencode')) return 'absent';
+  if (!opencodeIsRunning()) return 'idle';
+
+  console.log('');
+  console.log(`  ${dim(G.idle)} ${dim('restarting opencode service to apply the new key…')}`);
+  if (await restartOpencodeDaemon()) {
+    ok('opencode service restarted · new key is active');
+    return 'restarted';
+  }
+  warn('could not restart opencode service automatically');
+  console.log(`  ${accent(G.to)} ${dim('exit and reopen opencode to use the new key')}`);
+  return 'failed';
+}
+
 /**
  * Every command that changes something first proves the key it will keep still
  * works. Purging while the live key is rejected would erase the only working
@@ -2019,7 +2079,8 @@ async function cmdRotate(args, key, flags) {
   if (r.old) walletDrop(r.old);
   console.log('');
   const code = await cmdVerify();
-  await offerSessionClose();
+  const restart = await applyOpencodeRestart();
+  if (restart !== 'restarted') await offerSessionClose();
   return code;
 }
 
@@ -2978,7 +3039,8 @@ async function switchFlow(entry, quotas = new Map()) {
     ],
   });
   if (INTERACTIVE_MENU && OUT_TTY) await pause();
-  await offerSessionClose();
+  const restart = await applyOpencodeRestart();
+  if (restart !== 'restarted') await offerSessionClose();
   return 'switch';
 }
 

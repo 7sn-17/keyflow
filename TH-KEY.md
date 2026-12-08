@@ -186,6 +186,12 @@ So a key you keep in the wallet is treated as intentional: `t verify` stays
 quiet about it and `t purge` will not scrub it. `t rotate` is the full
 replacement — it does what `switch` does and also drops the old key.
 
+After a `switch`, `rotate`, or an `add` that you activate, if `opencode` is
+installed and running the tool runs `opencode service restart` (10 s timeout) so
+its daemon reloads the key without closing the TUI. If the command is missing or
+fails, it prints the fallback and offers the usual exit/reopen. Set
+`TH_NO_OPENCODE_RESTART=1` to skip the automatic restart.
+
 ### Quotas
 
 Entering My keys fetches every key's allowance in parallel, one call per key,
