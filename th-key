@@ -3314,7 +3314,92 @@ async function mergeBackup(source) {
   return 0;
 }
 
-/** Pick a backup to import (Android picker → Downloads search → manual path). */
+/** Resolve a `~/…` path the user typed against $HOME. */
+function expandTilde(p) {
+  if (!p) return p;
+  if (p === '~') return HOME;
+  if (p.startsWith('~/')) return path.join(HOME, p.slice(2));
+  return p;
+}
+
+/** Spawn a child and wait for it to both exit *and* close (stdio inherited). */
+function runAndWait(cmd, args) {
+  return new Promise((resolve) => {
+    let child;
+    try {
+      const { spawn } = require('node:child_process');
+      child = spawn(cmd, args, { stdio: 'inherit' });
+    } catch (e) {
+      return resolve({ error: e });
+    }
+    let exited = false, closed = false, code = -1;
+    const done = () => { if (exited && closed) resolve({ code }); };
+    child.on('error', () => { exited = true; closed = true; resolve({ code: -1 }); });
+    child.on('exit', (c) => { exited = true; code = c; done(); });
+    child.on('close', (c) => { closed = true; if (c !== null) code = c; done(); });
+  });
+}
+
+/**
+ * Look for backup-shaped JSON where people actually save files. Depth-limited,
+ * content-sniffed (first 200 bytes), capped at 5 hits and 3 seconds so it never
+ * freezes the terminal on a big phone.
+ */
+function findBackupCandidates() {
+  const isDir = (p) => { try { return fs.statSync(p).isDirectory(); } catch { return false; } };
+  const roots = (isTermux ? [
+    path.join(HOME, 'storage', 'downloads'),
+    path.join(HOME, 'storage', 'shared', 'Download'),
+    path.join(HOME, 'storage', 'documents'),
+    path.join(HOME, 'storage', 'shared', 'Documents'),
+    path.join(HOME, 'storage', 'shared', 'WhatsApp', 'Media', 'WhatsApp Documents'),
+    path.join(HOME, 'storage', 'shared', 'Telegram'),
+    path.join(HOME, 'storage', 'dcim'),
+  ] : [
+    path.join(HOME, 'Downloads'),
+    path.join(HOME, 'Documents'),
+    path.join(HOME, 'Desktop'),
+  ]).filter(isDir);
+
+  const MAX = 5, DEPTH = 3, deadline = Date.now() + 3000;
+  const found = [], seen = new Set();
+
+  const isBackup = (file) => {
+    try {
+      const fd = fs.openSync(file, 'r');
+      const buf = Buffer.alloc(200);
+      const n = fs.readSync(fd, buf, 0, 200, 0);
+      fs.closeSync(fd);
+      const head = buf.slice(0, n).toString('utf8');
+      return head.includes('"thk_live_"') || head.includes('"keys"');
+    } catch { return false; }
+  };
+
+  const walk = (dir, depth) => {
+    if (found.length >= MAX || Date.now() > deadline) return;
+    let entries = [];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const ent of entries) {
+      if (found.length >= MAX || Date.now() > deadline) return;
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        if (depth < DEPTH) walk(full, depth + 1);
+      } else if (ent.isFile() && ent.name.toLowerCase().endsWith('.json') && !seen.has(full)) {
+        seen.add(full);
+        if (isBackup(full)) found.push(full);
+      }
+    }
+  };
+
+  for (const r of roots) {
+    if (found.length >= MAX || Date.now() > deadline) break;
+    walk(r, 0);
+  }
+  return found;
+}
+
+/** Pick a backup to import (Android picker → broad search → manual path). */
 async function importWallet(sourceArg) {
   if (!sourceArg && !OUT_TTY) {
     fail('usage: t import <path>');
@@ -3323,47 +3408,54 @@ async function importWallet(sourceArg) {
   const wizard = await ensureTermuxApi();
   if (wizard === 'cancel') return 0;
 
-  let source = sourceArg ? path.resolve(sourceArg) : null;
+  let source = sourceArg ? path.resolve(expandTilde(sourceArg)) : null;
 
+  // 1] Android file picker (browses the whole phone instantly)
   if (!source && isTermux && hasTermuxAPI()) {
     process.stdout.write(`  ${dim('open file picker to select your backup?')} ${dim('[Y/n]')} ${accent(G.arrow)} `);
     const a = await readLine('');
     if (a === null || a.trim() === '' || /^y/i.test(a.trim())) {
       const tmpPath = path.join(HOME, 'tokenharbor-import.json');
       try { fs.unlinkSync(tmpPath); } catch { /* none */ }
-      try {
-        const { spawnSync } = require('node:child_process');
-        spawnSync('termux-storage-get', [tmpPath], { stdio: 'inherit' });
-      } catch { /* picker unavailable */ }
-      if (!fs.existsSync(tmpPath)) {
-        console.log(`  ${dim('· import cancelled')}`);
-        if (OUT_TTY) await holdPrompt();
-        return 0;
+      await runAndWait('termux-storage-get', [tmpPath]);
+      await nap(200);
+      if (fs.existsSync(tmpPath)) {
+        let size = 0;
+        try { size = fs.statSync(tmpPath).size; } catch { /* vanished */ }
+        if (size === 0) {
+          fail('file copy failed or was empty');
+          if (OUT_TTY) await holdPrompt();
+          return 0;
+        }
+        source = tmpPath;
       }
-      source = tmpPath;
+      // no file → cancelled; fall through to the broad search below
     }
   }
 
+  // 2] Broad but bounded search
   if (!source) {
-    const dir = getBackupDir();
-    let files = [];
-    try { files = fs.readdirSync(dir).filter((f) => /^tokenharbor-backup-\d{8}\.json$/.test(f)).sort(); } catch { /* no dir */ }
-    if (files.length === 1) {
-      console.log(`  ${dim('found:')} ${files[0]}`);
+    const found = findBackupCandidates();
+    if (found.length === 1) {
+      console.log(`  ${dim('found:')} ${found[0]}`);
       process.stdout.write(`  ${dim('import this file?')} ${dim('[Y/n]')} ${accent(G.arrow)} `);
       const a = await readLine('');
-      if (a === null || a.trim() === '' || /^y/i.test(a.trim())) source = path.join(dir, files[0]);
-    } else if (files.length > 1) {
+      if (a === null || a.trim() === '' || /^y/i.test(a.trim())) source = found[0];
+    } else if (found.length > 1) {
       console.log('');
-      files.forEach((f, i) => console.log(`  ${accent(String(i + 1))}  ${f}`));
+      found.forEach((f, i) => console.log(`  ${accent(String(i + 1))}  ${f}`));
       console.log('');
-      process.stdout.write(`  ${dim('pick a number')} ${accent(G.arrow)} `);
+      process.stdout.write(`  ${dim('pick a number, or q for a path')} ${accent(G.arrow)} `);
       const a = await readLine('');
-      const i = Number(String(a || '').trim()) - 1;
-      if (i >= 0 && i < files.length) source = path.join(dir, files[i]);
+      const t = String(a || '').trim().toLowerCase();
+      if (t !== 'q') {
+        const i = Number(t) - 1;
+        if (i >= 0 && i < found.length) source = found[i];
+      }
     }
   }
 
+  // 3] Manual path
   if (!source) {
     process.stdout.write(`  ${dim('file path')} ${accent(G.arrow)} `);
     const a = await readLine('');
@@ -3372,7 +3464,7 @@ async function importWallet(sourceArg) {
       if (OUT_TTY) await holdPrompt();
       return 0;
     }
-    source = path.resolve(a.trim());
+    source = path.resolve(expandTilde(a.trim()));
   }
 
   return mergeBackup(source);
@@ -3423,7 +3515,6 @@ function renderMenu() {
   console.log('');
   for (const [n, label, hint] of MENU) {
     console.log(`  ${accent(bold(n))}  ${pad(txt(label), 22)} ${dim(txt(hint))}`);
-    if (n === '7') console.log(`     ${dim("tip: saves directly to your phone's Downloads folder")}`);
   }
   console.log('');
   console.log(`  ${accent(bold('h'))}  ${pad('Help', 22)} ${dim('every command, one page')}`);
@@ -3776,7 +3867,7 @@ async function dispatch(cmd, args, flags) {
 async function main() {
   const argv = process.argv.slice(2);
   if (argv.length === 1 && (argv[0] === '--version' || argv[0] === '-v')) {
-    console.log('1.1.0');
+    console.log('1.1.1');
     return 0;
   }
   // Safety net for automated runs: with TH_TEST set, refuse to operate on the

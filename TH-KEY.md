@@ -25,7 +25,6 @@ the menu itself) can call the same code.
   5  Clean up               purge stale keys, verify
   6  Doctor                 check every link in the chain
   7  Backup & restore       export or import your wallet
-     tip: saves directly to your phone's Downloads folder
 
   h  Help                   every command, one page
   q  Quit
@@ -349,8 +348,11 @@ active key and never removes an existing one. It accepts the export format
 (`{version, exported_at, keys}`) and a bare array of entries. Before writing it
 copies the wallet to `keys.json.bak.<unix_ts>` (mode `0600`); a repeat import
 adds nothing and leaves the wallet byte-identical. Sources, in order: the
-Android file picker (Termux:API), a single `tokenharbor-backup-*.json` found in
-Downloads (or a numbered list if there are several), or a manual path.
+Android file picker (Termux:API); then a bounded search of the folders people
+actually save to — Downloads, Documents, Telegram, WhatsApp documents and DCIM
+on Termux; `~/Downloads`, `~/Documents`, `~/Desktop` elsewhere — for any `.json`
+whose first bytes look like a backup, capped at 5 files and 3 seconds; then a
+manual path you type (a leading `~` is expanded).
 
 On Termux without the Termux:API add-on, both flows offer a setup wizard: it
 opens the F-Droid APK page
