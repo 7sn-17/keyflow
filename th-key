@@ -63,7 +63,7 @@ const { execFileSync } = require('node:child_process');
 
 const HOME = os.homedir();
 const GATEWAY = (process.env.TOKENHARBOR_GATEWAY || 'https://tokenharbor.ai').replace(/\/+$/, '');
-const VERSION = '1.2.3';
+const VERSION = '1.2.4';
 
 // Piping into `head`/`less` closes stdout early; that is not an error.
 for (const stream of [process.stdout, process.stderr]) {
@@ -181,6 +181,13 @@ function pad(s, n) {
   s = String(s);
   const d = n - len(s);
   return d > 0 ? s + ' '.repeat(d) : s;
+}
+
+/** Right-align to a visible width, ignoring colour codes. */
+function padLeft(s, n) {
+  s = String(s);
+  const d = n - len(s);
+  return d > 0 ? ' '.repeat(d) + s : s;
 }
 
 /** Left margin + title on the left, quiet context on the right, then a rule. */
@@ -718,34 +725,46 @@ function buildInventory({ history = true, sqlite = true } = {}) {
 
 async function gatewayProbe(key, model = 'deepseek-v4.1-flash:free', timeoutMs = 30_000) {
   const started = Date.now();
-  const res = await fetch(`${GATEWAY}/v1/chat/completions`, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      model,
-      messages: [{ role: 'user', content: 'x' }],
-      max_tokens: 1,
-    }),
-    signal: AbortSignal.timeout(timeoutMs),
-  });
+  let res;
+  try {
+    res = await fetch(`${GATEWAY}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model,
+        messages: [{ role: 'user', content: 'x' }],
+        max_tokens: 1,
+      }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (e) {
+    // A dead network or a timeout must not take the caller down: report it as
+    // a probe result so the list can show `! timeout` instead of crashing.
+    const code = e?.name === 'TimeoutError' ? 'timeout' : 'network';
+    return { ok: false, status: 0, code, ms: Date.now() - started, resets: null };
+  }
+  // The quota headers can ride on a 429 too, so read them before checking `ok`.
+  const h = res.headers;
+  const quota = {
+    plan: h.get('x-th-plan'),
+    usedPct: h.get('x-th-free-used-pct'),
+    resets: h.get('x-th-free-resets'),
+    route: h.get('x-th-route-decision'),
+  };
   if (!res.ok) {
     let code = '';
     try {
       const b = await res.json();
       code = b?.error?.code || b?.error?.type || '';
     } catch {}
-    return { ok: false, status: res.status, code, ms: Date.now() - started };
+    return { ok: false, status: res.status, code, ms: Date.now() - started, ...quota };
   }
-  const h = res.headers;
   const body = await res.json().catch(() => null);
   return {
     ok: true,
     ms: Date.now() - started,
     answer: body?.choices?.[0]?.message?.content ?? null,
-    plan: h.get('x-th-plan'),
-    usedPct: h.get('x-th-free-used-pct'),
-    resets: h.get('x-th-free-resets'),
-    route: h.get('x-th-route-decision'),
+    ...quota,
   };
 }
 
@@ -761,7 +780,14 @@ async function verifyKey(key) {
         const b = await res.json();
         code = b?.error?.code || b?.error?.type || '';
       } catch {}
-      return { ok: false, status: res.status, code };
+      return {
+        ok: false,
+        status: res.status,
+        code,
+        plan: res.headers.get('x-th-plan'),
+        usedPct: res.headers.get('x-th-free-used-pct'),
+        resets: res.headers.get('x-th-free-resets'),
+      };
     }
     const body = await res.json();
     const ids = Array.isArray(body?.data) ? body.data.map((m) => m.id).filter(Boolean) : [];
@@ -781,9 +807,32 @@ async function preflight(key, opts = {}) {
   const steps = [];
   const add = (okFlag, label, detail, soft = false) => steps.push({ ok: okFlag, label, detail: detail || '', soft });
 
-  // 1. does the gateway accept it at all?
+  // 1. does the gateway accept it at all? An exhausted key can answer 429 even
+  //    here; that is a live key with a spent quota, not a broken one.
   const v = await verifyKey(key);
   if (!v.ok) {
+    if (v.status === 429) {
+      add(true, 'accepted by gateway', 'rate-limited (429)');
+      add(true, 'free route available', 'not probed — quota exhausted');
+      add(true, 'completion works', 'not probed — quota exhausted');
+      add(true, 'plan', `currently exhausted${v.resets ? ` · resets ${String(v.resets).slice(0, 10)}` : ''}`);
+      const installed = currentKey();
+      add(key !== installed, 'not already installed', key === installed ? 'same key as now' : '', true);
+      return {
+        ok: true,
+        exhausted: true,
+        steps,
+        model: null,
+        probe: {
+          ok: false,
+          status: 429,
+          plan: v.plan || null,
+          usedPct: v.usedPct,
+          resets: v.resets || null,
+        },
+        ids: [],
+      };
+    }
     add(false, 'accepted by gateway', v.code || `http ${v.status}`);
     return { ok: false, steps, fatal: true };
   }
@@ -799,24 +848,37 @@ async function preflight(key, opts = {}) {
   }
   add(true, 'free route available', `${chosen}${free.length > 1 ? dim(` +${free.length - 1} more`) : ''}`);
 
-  // 3. does it actually complete?
+  // 3. does it actually complete? 429 means accepted-but-exhausted (valid);
+  //    401/403 means the key itself is dead (not valid).
   const p = await gatewayProbe(key, chosen);
+  let exhausted = false;
   if (!p.ok) {
-    add(false, 'completion works', p.code || `http ${p.status}`);
-    return { ok: false, steps, fatal: true, ids: v.ids };
+    if (p.status === 429) {
+      exhausted = true;
+      add(true, 'completion works', 'quota exhausted (429)');
+    } else {
+      add(false, 'completion works', p.code || `http ${p.status}`);
+      return { ok: false, steps, fatal: true, ids: v.ids };
+    }
+  } else {
+    add(true, 'completion works', `${p.answer !== null ? 'reply in ' : ''}${p.ms} ms`);
   }
-  add(true, 'completion works', `${p.answer !== null ? 'reply in ' : ''}${p.ms} ms`);
 
   // 4. what plan does it land on?
   const used = Number(p.usedPct);
-  const left = Number.isFinite(used) ? `${Math.max(0, 100 - used)}% left` : 'allowance unknown';
-  add(true, 'plan', `${p.plan || '?'} · ${left}${p.resets ? ` · resets ${p.resets.slice(0, 10)}` : ''}`);
+  const left = exhausted ? 0 : Number.isFinite(used) ? Math.max(0, 100 - used) : null;
+  const allowance = exhausted
+    ? 'currently exhausted'
+    : Number.isFinite(used)
+      ? `${left}% left`
+      : 'allowance unknown';
+  add(true, 'plan', `${p.plan || '?'} · ${allowance}${p.resets ? ` · resets ${String(p.resets).slice(0, 10)}` : ''}`);
 
   // 5. is it already the installed key? informational, never blocking
   const installed = currentKey();
   add(key !== installed, 'not already installed', key === installed ? 'same key as now' : '', true);
 
-  return { ok: steps.every((s) => s.ok || s.soft), steps, model: chosen, probe: p, ids: v.ids };
+  return { ok: steps.every((s) => s.ok || s.soft), exhausted, steps, model: chosen, probe: p, ids: v.ids };
 }
 
 function printSteps(steps) {
@@ -838,7 +900,8 @@ async function cmdCheck(key) {
   printSteps(pre.steps);
   console.log('');
   if (pre.ok) {
-    ok('this key works — safe to install');
+    if (pre.exhausted) ok('key is valid (currently exhausted)');
+    else ok('this key works — safe to install');
     return 0;
   }
   fail('this key does not work — do not install it');
@@ -2588,15 +2651,43 @@ async function cmdRestart(flags = {}) {
 /** One network call: what is left on a key, and when it resets. */
 async function quotaOf(key) {
   const p = await gatewayProbe(key, 'deepseek-v4.1-flash:free', 15_000);
-  if (!p.ok) return { ok: false, left: null, used: null, plan: null, resets: null, code: p.code || p.status };
+  const resets = p.resets || null;
+  if (!p.ok) {
+    const status = Number(p.status) || 0;
+    // 429 is not a broken key — it is a live key whose allowance is spent.
+    // 401/403 are dead keys; a transport failure is a timeout, not a verdict.
+    const kind =
+      status === 429
+        ? 'exhausted'
+        : status === 401
+          ? 'invalid'
+          : status === 403
+            ? 'revoked'
+            : p.code === 'timeout' || p.code === 'network'
+              ? 'timeout'
+              : 'error';
+    return {
+      ok: false,
+      kind,
+      status,
+      code: p.code || null,
+      left: null,
+      used: null,
+      plan: p.plan || null,
+      resets,
+    };
+  }
   const used = Number(p.usedPct);
   const finite = Number.isFinite(used);
+  const left = finite ? Math.max(0, 100 - used) : null;
   return {
     ok: true,
+    kind: left !== null && left <= 0 ? 'exhausted' : 'ok',
+    status: 200,
     used: finite ? used : null,
-    left: finite ? Math.max(0, 100 - used) : null,
+    left,
     plan: p.plan || null,
-    resets: p.resets || null,
+    resets,
   };
 }
 
@@ -2612,14 +2703,18 @@ async function fetchQuotas(entries) {
   return out;
 }
 
-/** active first, then stored in insertion order, then exhausted last. */
+/** active first, then stored in insertion order, then dead/exhausted last. */
 function sortWallet(entries, quotas, cur) {
   const rank = (e) => {
     if (e.key === cur) return 0;
     const q = quotas.get(e.key);
-    return q && q.left !== null && q.left <= 0 ? 2 : 1;
+    return isDead(q) ? 2 : 1;
   };
   return entries.slice().sort((a, b) => rank(a) - rank(b));
+}
+
+function isDead(q) {
+  return !!q && (q.kind === 'exhausted' || (q.left !== null && q.left <= 0));
 }
 
 const RESERVED_LETTERS = new Set(['q', 'r']);
@@ -2636,41 +2731,77 @@ function assignLetters(entries) {
 }
 
 function keyState(e, q, cur) {
+  const kind = q && q.kind;
+  if (kind === 'invalid') return { mark: red(G.no), word: 'invalid' };
+  if (kind === 'revoked') return { mark: red(G.no), word: 'revoked' };
+  if (kind === 'timeout' || kind === 'error') return { mark: yellow(G.idle), word: 'timeout' };
   if (e.key === cur) return { mark: green(G.dot), word: 'active' };
-  if (q && q.left !== null && q.left <= 0) return { mark: red(G.no), word: 'exhausted' };
+  if (isDead(q)) return { mark: red(G.no), word: 'exhausted' };
   return { mark: yellow(G.ring), word: 'stored' };
 }
 
-function resetCell(q) {
-  if (!q || !q.resets) return '—';
-  const d = daysUntil(q.resets);
-  return `${d === null ? '—' : `${d}d`} · ${fmtDate(q.resets)}`;
+/** The reset cell is always shown; a spent key still has a reset date. */
+function resetCell(q, entry) {
+  const kind = q && q.kind;
+  if (kind === 'invalid' || kind === 'revoked') return '· —';
+  const resets = (q && q.resets) || (entry && entry.last_reset) || null;
+  if (!resets) return '· unknown';
+  const d = daysUntil(resets);
+  if (d === null) return '· unknown';
+  return `${d}d · ${fmtDate(resets)}`;
+}
+
+/** Status column text without colour. */
+function quotaStatusText(q) {
+  const kind = q && q.kind;
+  if (kind === 'invalid') return 'invalid';
+  if (kind === 'revoked') return 'revoked';
+  if (kind === 'timeout' || kind === 'error') return 'timeout';
+  if (isDead(q)) return 'exhausted';
+  if (!q || !Number.isFinite(q.left)) return '—';
+  return `${q.left}% left`;
+}
+
+/** Status column, painted: red dead/empty, yellow unknown, tone for a live quota. */
+function quotaStatusPaint(q) {
+  const kind = q && q.kind;
+  const text = quotaStatusText(q);
+  if (kind === 'invalid' || kind === 'revoked') return red(`${G.no} ${text}`);
+  if (kind === 'timeout' || kind === 'error') return yellow(`! ${text}`);
+  if (isDead(q)) return red(`${G.no} ${text}`);
+  if (!q || !Number.isFinite(q.left)) return dim(text);
+  return quotaTone(q.left, q.used)(text);
 }
 
 function renderKeys(entries, quotas, letters, cur) {
   panel('Token Harbor · my keys');
   console.log('');
-  const tight = W < 60;
+  const tight = W < 75;
+  const nameW = tight ? 8 : 20;
+  const barW = tight ? 8 : 20;
+  const statusW = tight ? 10 : 12;
+  const resetW = tight ? 9 : 12;
   for (const [letter, e] of letters) {
     const q = quotas.get(e.key) || {};
     const { mark } = keyState(e, q, cur);
     const left = q.left;
-    const exhausted = left !== null && left <= 0;
     const name = tight ? `…${e.key.slice(-4)}` : shortMask(e.key);
-    const nick = e.label && !tight ? ` (${e.label.length > 12 ? `${e.label.slice(0, 11)}…` : e.label})` : '';
-    const pct = left === null ? (q.ok === false ? 'no answer' : '—') : `${left}% left`;
-    const paint = quotaTone(left === null ? 100 : left, q.used);
-    const low = Number.isFinite(q.used) && q.used >= 95 && left > 0 ? dim(' · low') : '';
-    const tail = !tight && q.resets ? `  ${dim(resetCell(q))}` : '';
+    const nickText = e.label && !tight ? ` (${e.label.length > 12 ? `${e.label.slice(0, 11)}…` : e.label})` : '';
+    const room = nameW - len(name);
+    const nick = nickText && room > 1 ? (len(nickText) <= room ? nickText : `${nickText.slice(0, room - 1)}…`) : '';
     console.log(
-      `  ${accent(letter)}  ${mark} ${pad(name + (nick ? dim(nick) : ''), tight ? 8 : 20)}  ` +
-        `${quotaBar(left === null ? 0 : left, tight ? 8 : 20, q.used)}  ${pad(paint(pct) + low, 12)}${tail}` +
-        `${exhausted ? `  ${red(G.no)}` : ''}`
+      `  ${accent(letter)}  ${mark} ${pad(name + (nick ? dim(nick) : ''), nameW)}  ` +
+        `${quotaBar(left === null ? 0 : left, barW, q.used)}  ${pad(quotaStatusPaint(q), statusW)}` +
+        `${padLeft(dim(resetCell(q, e)), resetW)}`
     );
   }
   if (entries.length <= 1) {
     console.log('');
     console.log(`  ${dim('+ add your first backup key')}`);
+  }
+  if (entries.some((e) => isDead(quotas.get(e.key)))) {
+    console.log('');
+    console.log(`  ${dim('· tip: press f to forget a dead key, or r to refresh.')}`);
   }
 
   rule();
@@ -2687,10 +2818,15 @@ function printKeysPlain(entries, quotas, cur) {
   for (const e of entries) {
     const q = quotas.get(e.key) || {};
     const { word } = keyState(e, q, cur);
-    const left = q.left === null ? '  ?' : String(q.left).padStart(3);
-    console.log(`  ${word.padEnd(9)} ${shortMask(e.key)}${e.label ? ` (${e.label})` : ''}  ${left}% left  ${resetCell(q)}`);
+    console.log(
+      `  ${word.padEnd(9)} ${shortMask(e.key)}${e.label ? ` (${e.label})` : ''}  ` +
+        `${pad(quotaStatusText(q), 11)}  ${padLeft(resetCell(q, e), 12)}`
+    );
   }
   if (!entries.length) console.log('  none');
+  if (entries.some((e) => isDead(quotas.get(e.key)))) {
+    console.log(`  · tip: press f to forget a dead key, or r to refresh.`);
+  }
   console.log('');
 }
 
@@ -2699,10 +2835,10 @@ function renderKey(entry, q, v, cur) {
   panel(shortMask(entry.key), `${mark} ${dim(word)}`);
   console.log('');
   const left = q.left;
-  const paint = quotaTone(left === null ? 100 : left, q.used);
-  console.log(`   ${quotaBar(left === null ? 0 : left, 20, q.used)}   ${paint(left === null ? '—' : `${left}% left`)}`);
-  const d = q.resets ? daysUntil(q.resets) : null;
-  console.log(`   ${dim(`resets ${q.resets ? String(q.resets).slice(0, 10) : '—'}${d === null ? '' : ` (in ${d} ${d === 1 ? 'day' : 'days'})`}`)}`);
+  console.log(`   ${quotaBar(left === null ? 0 : left, 20, q.used)}   ${quotaStatusPaint(q)}`);
+  const resetsIso = q.resets || entry.last_reset || null;
+  const d = resetsIso ? daysUntil(resetsIso) : null;
+  console.log(`   ${dim(`resets ${resetsIso ? String(resetsIso).slice(0, 10) : '—'}${d === null ? '' : ` (in ${d} ${d === 1 ? 'day' : 'days'})`}`)}`);
   const free = v.ok ? v.ids.filter((id) => id.endsWith(':free')).length : null;
   console.log(`   ${dim(`plan ${q.plan || '—'} · ${v.ok ? `${v.count} models` : 'models unavailable'}${free === null ? '' : ` · ${free} free routes`}`)}`);
   if (entry.label) console.log(`   ${dim(`nickname ${entry.label}`)}`);
@@ -2812,16 +2948,19 @@ async function switchFlow(entry, quotas = new Map()) {
     stepGap();
   }
 
-  const used = Number(pre.probe?.usedPct);
-  const left = Number.isFinite(used) ? Math.max(0, 100 - used) : null;
+  const usedRaw = Number(pre.probe?.usedPct);
+  const used = pre.exhausted ? (Number.isFinite(usedRaw) ? usedRaw : 100) : Number.isFinite(usedRaw) ? usedRaw : null;
+  const left = pre.exhausted ? 0 : Number.isFinite(used) ? Math.max(0, 100 - used) : null;
   walletUpsert(entry.key, {
-    last_used_pct: Number.isFinite(used) ? used : null,
+    last_used_pct: used,
     last_reset: pre.probe?.resets || null,
     last_checked: isoMin(),
   });
   quotas.set(entry.key, {
     ok: true,
-    used: Number.isFinite(used) ? used : null,
+    kind: left !== null && left <= 0 ? 'exhausted' : 'ok',
+    status: pre.exhausted ? 429 : 200,
+    used,
     left,
     plan: pre.probe?.plan || null,
     resets: pre.probe?.resets || null,
@@ -2830,7 +2969,7 @@ async function switchFlow(entry, quotas = new Map()) {
   console.log('');
   doneScreen({
     title: 'switch complete',
-    summary: `${shortMask(entry.key)} is now active${left === null ? '' : ` · ${left}% left`}`,
+    summary: `${shortMask(entry.key)} is now active${pre.exhausted ? ' · exhausted' : left === null ? '' : ` · ${left}% left`}`,
     body: ['', `${dim('previous key')} ${shortMask(old)} ${dim('· kept in the wallet')}`],
     next: 'open a NEW terminal so your tools pick it up',
     hints: [
@@ -2878,8 +3017,12 @@ async function addFlow() {
       continue;
     }
     const free = pre.ids ? pre.ids.filter((id) => id.endsWith(':free')).length : 0;
-    stepLine(`${green(G.ok)} accepted · ${pre.ids ? pre.ids.length : '?'} models · ${free} free route${free === 1 ? '' : 's'}`);
-    stepLine(`${green(G.ok)} plan ${pre.probe?.plan || '?'}${Number.isFinite(Number(pre.probe?.usedPct)) ? ` · ${Math.max(0, 100 - Number(pre.probe.usedPct))}% left` : ''}`);
+    stepLine(`${green(G.ok)} accepted · ${pre.ids && pre.ids.length ? pre.ids.length : '?'} models · ${free} free route${free === 1 ? '' : 's'}`);
+    if (pre.exhausted) {
+      stepLine(`${green(G.ok)} key is valid (currently exhausted)`);
+    } else {
+      stepLine(`${green(G.ok)} plan ${pre.probe?.plan || '?'}${Number.isFinite(Number(pre.probe?.usedPct)) ? ` · ${Math.max(0, 100 - Number(pre.probe.usedPct))}% left` : ''}`);
+    }
     stepGap();
 
     stepHead(3, 'nickname (optional, Enter to skip)');
@@ -2887,18 +3030,22 @@ async function addFlow() {
     const nick = await readLine('');
     stepGap();
 
-    const used = Number(pre.probe?.usedPct);
+    const usedRaw = Number(pre.probe?.usedPct);
+    const used = pre.exhausted ? (Number.isFinite(usedRaw) ? usedRaw : 100) : Number.isFinite(usedRaw) ? usedRaw : null;
+    const left = pre.exhausted ? 0 : Number.isFinite(used) ? Math.max(0, 100 - used) : null;
     const entries = walletUpsert(key, {
       label: nick && nick.trim() ? nick.trim() : null,
-      last_used_pct: Number.isFinite(used) ? used : null,
+      last_used_pct: used,
       last_reset: pre.probe?.resets || null,
       last_checked: isoMin(),
     });
     const entry = entries.find((e) => e.key === key);
     const quota = {
       ok: true,
-      used: Number.isFinite(used) ? used : null,
-      left: Number.isFinite(used) ? Math.max(0, 100 - used) : null,
+      kind: left !== null && left <= 0 ? 'exhausted' : 'ok',
+      status: pre.exhausted ? 429 : 200,
+      used,
+      left,
       plan: pre.probe?.plan || null,
       resets: pre.probe?.resets || null,
     };

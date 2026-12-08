@@ -152,7 +152,15 @@ States:
 
 - `●` **active** — the key in charge, mirrored into config.json and env.sh
 - `○` **stored** — kept in the wallet, written to no other file
-- `✗` **exhausted** — 0% left (or the gateway did not answer)
+- `✗` **exhausted** — 0% left, or the gateway answered 429; still a valid key
+- `✗` **invalid** / **revoked** — 401 / 403; the key itself is dead
+- `!` **timeout** — no answer (timeout or refused connection)
+
+Every row carries a reset column on the right (`6d · Dec 13`). For an exhausted
+key it is read from the `x-th-free-resets` header on the 429, then falls back to
+`last_reset` in keys.json, then `· unknown`. Invalid/revoked keys show `· —`.
+A 429 never blocks `t add` or `t check`: both print
+`✓ key is valid (currently exhausted)` and let the key into the wallet.
 
 Actions on an inactive key (pick its letter):
 
@@ -184,6 +192,11 @@ Entering My keys fetches every key's allowance in parallel, one call per key,
 and shows it as a coloured bar. Nothing is cached: re-rendering after an action
 reuses the numbers just fetched, but leaving and coming back fetches again. The
 main menu only looks at the active key — one call per open.
+
+A 429 is treated as a live key with a spent quota, not a failed check, so an
+exhausted key keeps its place in the wallet and shows its reset date. When at
+least one key is exhausted the list adds a dim hint:
+`· tip: press f to forget a dead key, or r to refresh.`
 
 ### Renewal
 
