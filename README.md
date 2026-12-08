@@ -68,6 +68,10 @@ cd tokenharbor-key
   Continue, Aider, OpenClaw, pi, omp, Hermes, Qwen Code, CodeBuddy.
 - **Automatic shutdown** — when you switch keys while opencode is running, it
   offers to stop it, scrub the database, and restart it.
+- **Local rotating proxy (beta)** — `t proxy start` runs an OpenAI-compatible
+  proxy on `127.0.0.1:8080` that spreads traffic across the wallet. A 429 marks
+  that key spent and retries the same request with the next healthy key, piping
+  the stream straight through. `t proxy stop` restores `opencode.json`.
 
 ## Screenshots
 
@@ -86,7 +90,8 @@ Inside the menu you can type a number `1-7`, or any command name (with or
 without the leading `t`). The menu uses the same dispatcher as the shell, so
 every subcommand — current or future — works inside the menu automatically.
 
-Direct subcommands are listed under `t help --all`.
+Direct subcommands are listed under `t help --all` (for example
+`t proxy start` — the local rotating proxy, in beta).
 
 ## What it touches
 

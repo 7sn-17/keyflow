@@ -447,6 +447,9 @@ input, so scripts never hang.
 | `t export [path]` | write a plaintext backup of the wallet |
 | `t import <path>` | merge keys from a backup file into the wallet |
 | `t update` | download and install the latest version |
+| `t proxy start` | local rotating API proxy on `127.0.0.1:8080` (beta) |
+| `t proxy stop` | stop the proxy and restore `opencode.json` |
+| `t proxy status` | engine state, listener, active key |
 | `t help [--all]` | the short page / every command |
 
 Flags: `--dry-run` `--yes` `--force` `--connect` `--keep-old` `--no-history`
@@ -499,6 +502,11 @@ live):
 
 - `~/.tokenharbor/keys.json` — every key you own, active and inactive
 
+The local proxy (beta) adds its own non-secret state:
+
+- `~/.tokenharbor/proxy.json`, `proxy.pid`, `proxy.log`
+- `~/.config/opencode/opencode.json.proxy.bak` — the config from before the proxy
+
 Erased on `purge`:
 
 - `~/.bash_history`, `~/.local/state/opencode/prompt-history.jsonl`
@@ -524,6 +532,30 @@ x-th-free-resets: 2026-12-15T08:23:38Z
 `100 - used_pct`. The probe itself costs a few tokens of that allowance, and
 `used_pct` is an integer, so `0` means “under 1%”. Nothing is cached — two
 `t status` runs are two live calls.
+
+## Local proxy (beta)
+
+`t proxy start` runs a small OpenAI-compatible proxy on `127.0.0.1:8080` so one
+client can spread its traffic across the whole wallet. It is backend-only for
+now — it is deliberately **not** in the interactive menu.
+
+- Requests are forwarded to the gateway with the **active** key; the response is
+  piped straight back, so streamed (`text/event-stream`) replies arrive chunk by
+  chunk exactly as the upstream sends them.
+- On a **429** the key is marked exhausted (its `last_used_pct` becomes 100 and
+  the 429’s reset date is kept) and the same request is retried with the next
+  healthy key from `keys.json`. The client never sees the 429 unless **every**
+  key is spent — then it gets a 429 of its own.
+- A key counts as healthy unless it is already spent and has not reset yet.
+- `t proxy start` backs up `~/.config/opencode/opencode.json` to
+  `opencode.json.proxy.bak`, rewrites the `tokenharbor` provider to
+  `baseURL http://127.0.0.1:8080/v1` with the placeholder key `proxy`, restarts
+  the opencode service if it is running, and holds a Termux wake-lock.
+- `t proxy stop` kills the engine, restores `opencode.json` from the backup,
+  restarts opencode, and releases the wake-lock.
+
+State lives in `~/.tokenharbor/proxy.json` + `proxy.pid`; the request log is
+`~/.tokenharbor/proxy.log`. `TH_PROXY_PORT` overrides the port (tests use it).
 
 ## Safety model
 

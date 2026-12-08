@@ -59,11 +59,13 @@ const path = require('node:path');
 const tty = require('node:tty');
 const readline = require('node:readline');
 const crypto = require('node:crypto');
+const http = require('node:http');
+const https = require('node:https');
 const { execFileSync } = require('node:child_process');
 
 const HOME = os.homedir();
 const GATEWAY = (process.env.TOKENHARBOR_GATEWAY || 'https://tokenharbor.ai').replace(/\/+$/, '');
-const VERSION = '1.2.7';
+const VERSION = '1.3.0-beta.1';
 
 // Piping into `head`/`less` closes stdout early; that is not an error.
 for (const stream of [process.stdout, process.stderr]) {
@@ -89,7 +91,27 @@ const P = {
   ocShell: path.join(HOME, '.local', 'share', 'opencode', 'shell'),
   promptHistory: path.join(HOME, '.local', 'state', 'opencode', 'prompt-history.jsonl'),
   restartLog: path.join(HOME, '.local', 'share', 'opencode', 'restart-th.log'),
+  proxyPid: path.join(HOME, '.tokenharbor', 'proxy.pid'),
+  proxyState: path.join(HOME, '.tokenharbor', 'proxy.json'),
+  proxyLog: path.join(HOME, '.tokenharbor', 'proxy.log'),
+  ocProxyBak: path.join(HOME, '.config', 'opencode', 'opencode.json.proxy.bak'),
 };
+
+// --------------------------------------------------------------- proxy (PoC)
+// A local OpenAI-compatible proxy: `t proxy start|stop|status`. It listens on
+// 127.0.0.1:8080, forwards to the gateway with the active key, streams the
+// response straight through (SSE included), and on a 429 marks that key spent
+// and retries the same request with the next healthy key from the wallet.
+//
+// Backend only — nothing here is wired into the interactive menu yet.
+const PROXY_HOST = process.env.TH_PROXY_HOST || '127.0.0.1';
+const PROXY_PORT = Number(process.env.TH_PROXY_PORT) || 8080;
+const PROXY_KEY = 'proxy'; // the placeholder opencode sends; the real key is injected here
+const PROXY_URL = `http://${PROXY_HOST}:${PROXY_PORT}`;
+const PROXY_BASE = `${PROXY_URL}/v1`;
+
+// Keys this server process has already seen answer 429.
+const PROXY_SPENT = new Set();
 
 // Files that hold a live key and must be rewritten on `set`.
 const CONFIG_FILES = [P.thConfig, P.thEnv, P.opencode, P.continueCfg, P.claudeCfg, P.codebuddyCfg, P.bashrc];
@@ -1633,7 +1655,7 @@ function restartOpencodeDaemon() {
  * service restart is the safe, non-destructive alternative to closing the TUI.
  * Returns 'restarted' | 'failed' | 'idle' | 'absent' | 'disabled'.
  */
-async function applyOpencodeRestart() {
+async function applyOpencodeRestart(what = 'new key') {
   if (process.env.TH_NO_OPENCODE_RESTART === '1') return 'disabled';
   // Harnesses are isolated: never touch a real daemon unless a test opts in.
   if (process.env.TH_TEST === '1' && process.env.TH_OPENCODE_RESTART !== '1') return 'disabled';
@@ -1641,13 +1663,13 @@ async function applyOpencodeRestart() {
   if (!opencodeIsRunning()) return 'idle';
 
   console.log('');
-  console.log(`  ${dim(G.idle)} ${dim('restarting opencode service to apply the new key…')}`);
+  console.log(`  ${dim(G.idle)} ${dim(`restarting opencode service to apply the ${what}…`)}`);
   if (await restartOpencodeDaemon()) {
-    ok('opencode service restarted · new key is active');
+    ok(`opencode service restarted · ${what} is active`);
     return 'restarted';
   }
   warn('could not restart opencode service automatically');
-  console.log(`  ${accent(G.to)} ${dim('exit and reopen opencode to use the new key')}`);
+  console.log(`  ${accent(G.to)} ${dim(`exit and reopen opencode to use the ${what}`)}`);
   return 'failed';
 }
 
@@ -4033,6 +4055,394 @@ async function menu() {
   }
 }
 
+// ------------------------------------------------------------------- proxy
+
+/** Merge a patch into the proxy state file (best effort). */
+function writeProxyState(patch) {
+  const prev = readJson(P.proxyState, null);
+  const next = { ...(prev && typeof prev === 'object' ? prev : {}), ...patch };
+  try {
+    fs.mkdirSync(path.dirname(P.proxyState), { recursive: true });
+    fs.writeFileSync(P.proxyState, `${JSON.stringify(next, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+    fs.chmodSync(P.proxyState, 0o600);
+  } catch { /* best effort */ }
+  return next;
+}
+
+function proxyState() {
+  const j = readJson(P.proxyState, null);
+  return j && typeof j === 'object' ? j : null;
+}
+
+/** The pid from the pidfile, or 0 when there is none. */
+function proxyPidFromFile() {
+  try {
+    const n = Number(fs.readFileSync(P.proxyPid, 'utf8').trim());
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/** The pid of a live proxy, or 0. */
+function proxyRunning() {
+  const pid = proxyPidFromFile();
+  return pid && alive(pid) ? pid : 0;
+}
+
+function proxyListenPort() {
+  const st = proxyState();
+  return Number(st && st.port) || PROXY_PORT;
+}
+
+/** The active key first, then the rest of the wallet — each key once. */
+function proxyRing() {
+  const cur = currentKey();
+  const order = [];
+  if (cur) order.push(cur);
+  for (const e of readWallet()) if (e.key !== cur) order.push(e.key);
+  return [...new Set(order)];
+}
+
+/** A key is a candidate unless it is spent and has not reset yet. */
+function proxyHealthy(key) {
+  if (PROXY_SPENT.has(key)) return false;
+  const e = readWallet().find((x) => x.key === key);
+  if (e && Number(e.last_used_pct) >= 100) {
+    const r = e.last_reset ? Date.parse(e.last_reset) : NaN;
+    if (Number.isFinite(r) && r > Date.now()) return false;
+  }
+  return true;
+}
+
+function headerOf(h, name) {
+  const v = h && (h[name] ?? h[name.toLowerCase()]);
+  return Array.isArray(v) ? v[0] : v;
+}
+
+/** 429 ⇒ remember the key is spent and persist it in the wallet. */
+function markSpent(key, resets) {
+  PROXY_SPENT.add(key);
+  const fields = { last_used_pct: 100, last_checked: isoMin() };
+  if (resets) fields.last_reset = resets;
+  try { walletUpsert(key, fields); } catch { /* the wallet may be read-only */ }
+}
+
+/** A 200 carries fresh allowance headers; fold them back into the wallet. */
+function recordQuota(key, upRes) {
+  const used = Number(headerOf(upRes.headers, 'x-th-free-used-pct'));
+  if (!Number.isFinite(used)) return;
+  const resets = headerOf(upRes.headers, 'x-th-free-resets') || null;
+  try { walletRecordQuotas(new Map([[key, { ok: true, used, resets }]])); } catch { /* best effort */ }
+}
+
+function forwardHeaders(inHeaders, key) {
+  const h = { ...inHeaders };
+  delete h.host;
+  delete h.connection;
+  delete h['content-length']; // recomputed from the body actually sent
+  h['accept-encoding'] = 'identity'; // keep SSE uncompressed and immediate
+  h.authorization = `Bearer ${key}`;
+  return h;
+}
+
+function clientHeaders(upHeaders) {
+  const out = { ...upHeaders };
+  delete out.connection;
+  delete out['transfer-encoding'];
+  delete out['keep-alive'];
+  return out;
+}
+
+function sendProxy(res, status, body) {
+  if (res.headersSent) return res.end();
+  res.writeHead(status, { 'content-type': 'application/json' });
+  return res.end(JSON.stringify(body));
+}
+
+const PROXY_429_BODY = { error: { message: 'all keys are exhausted', type: 'rate_limit_error', code: 'rate_limit_exceeded' } };
+const PROXY_502_BODY = { error: { message: 'the gateway could not be reached', type: 'proxy_error', code: 'upstream_unreachable' } };
+
+/**
+ * One client request. The body is buffered so a 429 can be retried with another
+ * key; the first attempt still streams the request straight through, and every
+ * response is piped — so opencode sees SSE chunks the moment they arrive.
+ */
+function proxyRequest(req, res) {
+  const transport = new URL(GATEWAY).protocol === 'https:' ? https : http;
+  const upstream = new URL(GATEWAY);
+
+  const chunks = [];
+  let ended = false;
+  req.on('data', (c) => chunks.push(c));
+  req.on('end', () => { ended = true; });
+  const bodyReady = () => (ended ? Promise.resolve() : new Promise((r) => { req.once('end', r); req.once('error', r); }));
+
+  const ring = proxyRing().filter(proxyHealthy);
+  if (!ring.length) return sendProxy(res, 429, PROXY_429_BODY);
+
+  let saw429 = false;
+  let first = true;
+
+  const attempt = (idx) => {
+    if (idx >= ring.length) {
+      return sendProxy(res, saw429 ? 429 : 502, saw429 ? PROXY_429_BODY : PROXY_502_BODY);
+    }
+    const key = ring[idx];
+    const proxyReq = transport.request(
+      {
+        protocol: upstream.protocol,
+        hostname: upstream.hostname,
+        port: upstream.port || (upstream.protocol === 'https:' ? 443 : 80),
+        method: req.method,
+        path: req.url,
+        headers: forwardHeaders(req.headers, key),
+      },
+      (upRes) => {
+        const status = upRes.statusCode || 0;
+        if (status === 429) {
+          saw429 = true;
+          upRes.resume();
+          try { proxyReq.destroy(); } catch { /* already done */ }
+          markSpent(key, headerOf(upRes.headers, 'x-th-free-resets'));
+          bodyReady().then(() => attempt(idx + 1));
+          return;
+        }
+        recordQuota(key, upRes);
+        res.writeHead(status, clientHeaders(upRes.headers));
+        if (typeof res.flushHeaders === 'function') res.flushHeaders();
+        res.on('close', () => { try { upRes.destroy(); } catch { /* gone */ } });
+        upRes.pipe(res);
+      }
+    );
+    proxyReq.on('error', () => {
+      if (idx + 1 < ring.length) return bodyReady().then(() => attempt(idx + 1));
+      sendProxy(res, saw429 ? 429 : 502, saw429 ? PROXY_429_BODY : PROXY_502_BODY);
+    });
+    if (first) {
+      first = false;
+      req.pipe(proxyReq); // stream the request straight through
+    } else {
+      bodyReady().then(() => proxyReq.end(Buffer.concat(chunks)));
+    }
+  };
+  attempt(0);
+}
+
+/** The server process itself (`t proxy __serve`) — never returns until stopped. */
+function runProxyServer() {
+  const log = (line) => {
+    try { fs.appendFileSync(P.proxyLog, `${new Date().toISOString()} ${line}\n`); } catch { /* best effort */ }
+  };
+  const server = http.createServer((req, res) => {
+    if (req.url === '/__proxy/health' || req.url === '/__proxy/status') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, pid: process.pid, port: PROXY_PORT, uptime: Math.round(process.uptime()), keys: proxyRing().length, spent: PROXY_SPENT.size }));
+      return;
+    }
+    try {
+      proxyRequest(req, res);
+    } catch (e) {
+      log(`handler error: ${e && e.message}`);
+      sendProxy(res, 502, PROXY_502_BODY);
+    }
+  });
+  server.on('error', (e) => { log(`listen failed: ${e && e.message}`); process.exit(1); });
+  server.listen(PROXY_PORT, PROXY_HOST, () => {
+    fs.mkdirSync(path.dirname(P.proxyPid), { recursive: true });
+    fs.writeFileSync(P.proxyPid, `${process.pid}\n`, { mode: 0o600 });
+    writeProxyState({ pid: process.pid, host: PROXY_HOST, port: PROXY_PORT, upstream: GATEWAY, started: Date.now() });
+    log(`listening ${PROXY_HOST}:${PROXY_PORT} -> ${GATEWAY}`);
+  });
+  const shutdown = () => {
+    log('stopping');
+    try { fs.rmSync(P.proxyPid, { force: true }); } catch { /* gone */ }
+    try { server.close(() => process.exit(0)); } catch { process.exit(0); }
+    setTimeout(() => process.exit(0), 1500).unref();
+  };
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
+  return new Promise(() => {}); // stay up until a signal arrives
+}
+
+/** Start the detached server and wait until it answers; 0 on failure. */
+async function spawnProxyServer() {
+  const script = (() => { try { return fs.realpathSync(process.argv[1]); } catch { return process.argv[1]; } })();
+  const { spawn } = require('node:child_process');
+  let child;
+  try {
+    child = spawn(process.execPath, [script, 'proxy', '__serve'], { detached: true, stdio: 'ignore', env: process.env });
+  } catch {
+    return 0;
+  }
+  child.unref();
+  const pid = child.pid;
+  const deadline = Date.now() + 6000;
+  while (Date.now() < deadline) {
+    if (!alive(pid) && !proxyRunning()) return 0;
+    try {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 500);
+      const r = await fetch(`${PROXY_URL}/__proxy/health`, { signal: ctrl.signal });
+      clearTimeout(t);
+      if (r.ok) return pid;
+    } catch { /* not up yet */ }
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ }
+  return 0;
+}
+
+/** Point the opencode provider at the proxy, keeping the original as a backup. */
+function rewriteOpencodeForProxy(json) {
+  let changed = false;
+  const isGateway = (v) => typeof v === 'string' && /tokenharbor\.ai/i.test(v);
+  const adopt = (o) => {
+    if (!o || typeof o !== 'object') return;
+    if (isGateway(o.baseURL)) { o.baseURL = PROXY_BASE; changed = true; }
+    if (typeof o.apiKey === 'string' && o.apiKey !== PROXY_KEY) { o.apiKey = PROXY_KEY; changed = true; }
+  };
+  const visit = (node) => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) { node.forEach(visit); return; }
+    if (isGateway(node.baseURL)) adopt(node);
+    for (const v of Object.values(node)) if (v && typeof v === 'object') visit(v);
+  };
+  visit(json);
+  for (const trail of [['provider', 'tokenharbor', 'options'], ['providers', 'tokenharbor', 'settings']]) {
+    let o = json;
+    for (const k of trail) o = o && typeof o === 'object' ? o[k] : null;
+    if (o && typeof o === 'object') adopt(o);
+  }
+  return changed;
+}
+
+function applyProxyOpencode() {
+  const file = P.opencode;
+  if (!fs.existsSync(file)) return { ok: false, reason: 'absent', file };
+  let before;
+  try { before = fs.readFileSync(file, 'utf8'); } catch { return { ok: false, reason: 'unreadable', file }; }
+  let json;
+  try { json = JSON.parse(before); } catch { return { ok: false, reason: 'unparsable', file }; }
+  const already = before.includes(PROXY_HOST) && before.includes(`:${PROXY_PORT}`);
+  rewriteOpencodeForProxy(json);
+  const out = `${JSON.stringify(json, null, 2)}\n`;
+  if (!already && !fs.existsSync(P.ocProxyBak)) {
+    fs.mkdirSync(path.dirname(P.ocProxyBak), { recursive: true });
+    fs.writeFileSync(P.ocProxyBak, before, { mode: 0o600 });
+    fs.chmodSync(P.ocProxyBak, 0o600);
+  }
+  if (out !== before) fs.writeFileSync(file, out);
+  return { ok: true, file, changed: out !== before, already };
+}
+
+function restoreProxyOpencode() {
+  if (!fs.existsSync(P.ocProxyBak)) return { restored: false };
+  try {
+    fs.copyFileSync(P.ocProxyBak, P.opencode);
+    fs.unlinkSync(P.ocProxyBak);
+    return { restored: true };
+  } catch (e) {
+    return { restored: false, error: e && e.message };
+  }
+}
+
+function wakeLock(on) {
+  const cmd = on ? 'termux-wake-lock' : 'termux-wake-unlock';
+  if (!onPath(cmd)) return false;
+  try { execFileSync(cmd, [], { stdio: 'ignore', timeout: 5000 }); return true; } catch { return false; }
+}
+
+function fmtDur(sec) {
+  if (sec < 60) return `${sec}s`;
+  const m = Math.floor(sec / 60);
+  if (m < 60) return `${m}m ${sec % 60}s`;
+  return `${Math.floor(m / 60)}h ${m % 60}m`;
+}
+
+async function cmdProxyStart() {
+  head('proxy', `${PROXY_HOST}:${PROXY_PORT}`);
+  if (!currentKey() && !readWallet().length) throw new UserError('no key installed — run `t setup` first');
+  console.log('');
+  const was = proxyRunning();
+  if (was) {
+    info(`proxy already listening · pid ${was}`);
+  } else {
+    const pid = await spawnProxyServer();
+    if (!pid) throw new UserError(`could not start the proxy on ${PROXY_HOST}:${PROXY_PORT} — is the port busy?`);
+    ok(`proxy listening on ${accent(PROXY_URL)}`);
+    info(`forwarding to ${GATEWAY} · keys from the wallet`);
+  }
+  const oc = applyProxyOpencode();
+  if (!oc.ok) {
+    if (oc.reason === 'absent') warn(`opencode.json not found — point your client at ${PROXY_BASE}`);
+    else warn(`opencode.json left alone (${oc.reason})`);
+  } else if (oc.changed) {
+    ok(`opencode.json → ${PROXY_BASE} · key "${PROXY_KEY}"`);
+  } else if (oc.already) {
+    info('opencode.json already points at the proxy');
+  }
+  wakeLock(true);
+  await applyOpencodeRestart('proxy config');
+  console.log('');
+  next('proxy is up · chat requests now rotate across your keys', 't proxy status · t proxy stop');
+  return 0;
+}
+
+async function cmdProxyStop() {
+  head('proxy', 'stop');
+  console.log('');
+  const pid = proxyRunning();
+  if (pid) {
+    if (stopProcess(pid)) ok(`proxy stopped · pid ${pid}`);
+    else fail(`could not stop proxy · pid ${pid}`);
+  } else {
+    info('proxy is not running');
+  }
+  try { fs.rmSync(P.proxyPid, { force: true }); } catch { /* gone */ }
+  try { fs.rmSync(P.proxyState, { force: true }); } catch { /* gone */ }
+  const r = restoreProxyOpencode();
+  if (r.restored) ok('opencode.json restored from backup');
+  else info('no opencode.json backup to restore');
+  wakeLock(false);
+  await applyOpencodeRestart('gateway config');
+  console.log('');
+  next('opencode is back on the gateway directly');
+  return 0;
+}
+
+async function cmdProxyStatus() {
+  const pid = proxyRunning();
+  const port = proxyListenPort();
+  head('proxy', `${PROXY_HOST}:${port}`);
+  console.log('');
+  if (pid) {
+    const st = proxyState() || {};
+    const up = st.started ? fmtDur(Math.max(0, Math.round((Date.now() - st.started) / 1000))) : '';
+    field('state', `${green(G.dot)} running · pid ${pid}${up ? ` · up ${up}` : ''}`);
+  } else {
+    field('state', `${dim(G.ring)} stopped`);
+  }
+  field('listen', `${PROXY_HOST}:${port}`);
+  field('upstream', GATEWAY);
+  const cur = currentKey();
+  field('active', cur ? tag(cur) : dim('<none>'));
+  const wallet = readWallet();
+  const spent = wallet.filter((e) => Number(e.last_used_pct) >= 100).length;
+  field('wallet', `${wallet.length} key${wallet.length === 1 ? '' : 's'}${spent ? ` · ${spent} exhausted` : ''}`);
+  field('opencode', fs.existsSync(P.ocProxyBak) ? `${green(G.ok)} proxied · backup saved` : `${dim(G.ring)} direct`);
+  return 0;
+}
+
+async function cmdProxy(args) {
+  const sub = String(args[0] || '').toLowerCase();
+  if (sub === 'start') return cmdProxyStart();
+  if (sub === 'stop') return cmdProxyStop();
+  if (sub === 'status') return cmdProxyStatus();
+  if (sub === '__serve') return runProxyServer();
+  throw new UserError('usage: t proxy start | stop | status');
+}
+
 // ----------------------------------------------------------------------- main
 
 function parseArgs(argv) {
@@ -4112,6 +4522,11 @@ function usage(all = false) {
       ['t backup', 'export or import your wallet (menu 7)'],
       ['t export [path]', 'write a plaintext backup of the wallet'],
       ['t import <path>', 'merge keys from a backup file'],
+    ]],
+    ['proxy (beta)', [
+      ['t proxy start', 'local rotating proxy on 127.0.0.1:8080'],
+      ['t proxy stop', 'stop it and restore opencode.json'],
+      ['t proxy status', 'is it up, and where it reads keys from'],
     ]],
     ['maintenance', [
       ['t update', 'download and install the latest version'],
@@ -4195,6 +4610,8 @@ async function dispatch(cmd, args, flags) {
       return await importWallet(args[0]);
     case 'update':
       return await cmdUpdate();
+    case 'proxy':
+      return await cmdProxy(args);
     case 'test-glyphs':
       return cmdTestGlyphs();
     case undefined:
