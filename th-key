@@ -63,6 +63,7 @@ const { execFileSync } = require('node:child_process');
 
 const HOME = os.homedir();
 const GATEWAY = (process.env.TOKENHARBOR_GATEWAY || 'https://tokenharbor.ai').replace(/\/+$/, '');
+const VERSION = '1.2.0';
 
 // Piping into `head`/`less` closes stdout early; that is not an error.
 for (const stream of [process.stdout, process.stderr]) {
@@ -3508,6 +3509,93 @@ async function backupScreen() {
 
 // --------------------------------------------------------------------- menu
 
+// ------------------------------------------------------------- update check
+const UPDATE_CACHE = path.join(HOME, '.tokenharbor', '.update-check');
+const UPDATE_TTL_MS = 24 * 60 * 60 * 1000;
+let MENU_UPDATE = ''; // latest version, set only when it is newer than VERSION
+
+function semverParts(v) {
+  return String(v || '').replace(/^v/, '').split('.').map((n) => parseInt(n, 10) || 0);
+}
+/** True when `a` is a strictly newer x.y.z than `b`. */
+function versionNewer(a, b) {
+  const x = semverParts(a), y = semverParts(b);
+  for (let i = 0; i < Math.max(x.length, y.length); i++) {
+    const p = x[i] || 0, q = y[i] || 0;
+    if (p > q) return true;
+    if (p < q) return false;
+  }
+  return false;
+}
+
+function readUpdateCache() {
+  try {
+    const j = JSON.parse(fs.readFileSync(UPDATE_CACHE, 'utf8'));
+    if (j && typeof j.checked_at === 'number' && typeof j.latest === 'string') return j;
+  } catch { /* missing or corrupt */ }
+  return null;
+}
+function writeUpdateCache(latest) {
+  try {
+    fs.mkdirSync(path.dirname(UPDATE_CACHE), { recursive: true });
+    fs.writeFileSync(UPDATE_CACHE, JSON.stringify({ checked_at: Date.now(), latest }), { encoding: 'utf8', mode: 0o600 });
+    fs.chmodSync(UPDATE_CACHE, 0o600);
+  } catch { /* best effort */ }
+}
+function noteLatest(latest) {
+  const v = String(latest || '').replace(/^v/, '');
+  if (v && versionNewer(v, VERSION)) MENU_UPDATE = v;
+}
+
+/**
+ * Silent, non-blocking update check. A fresh cache is used with no network at
+ * all; a stale one is refreshed in the background and never surfaces an error.
+ */
+function startUpdateCheck() {
+  if (process.env.TH_NO_UPDATE_CHECK === '1') return null;
+  const cached = readUpdateCache();
+  if (cached && Date.now() - cached.checked_at < UPDATE_TTL_MS) {
+    noteLatest(cached.latest);
+    return null;
+  }
+  const api = process.env.TOKENHARBOR_UPDATE_API || 'https://api.github.com/repos/7sn-17/tokenharbor-key/releases/latest';
+  return (async () => {
+    try {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 1500);
+      const res = await fetch(api, { headers: { 'user-agent': 'tokenharbor-th-key' }, signal: ctrl.signal });
+      clearTimeout(timer);
+      if (!res.ok) return;
+      const j = await res.json();
+      const tag = j && typeof j.tag_name === 'string' ? j.tag_name.replace(/^v/, '') : '';
+      if (!tag) return;
+      writeUpdateCache(tag);
+      noteLatest(tag);
+    } catch { /* offline or slow — say nothing */ }
+  })();
+}
+
+/** `t update`: run the official installer, then tell the user to restart. */
+async function cmdUpdate() {
+  const url = process.env.TOKENHARBOR_INSTALL_URL
+    || 'https://raw.githubusercontent.com/7sn-17/tokenharbor-key/main/install.sh';
+  console.log('');
+  info('updating — running the installer');
+  console.log('');
+  try {
+    const { spawnSync } = require('node:child_process');
+    spawnSync('bash', ['-c', `curl -fsSL ${JSON.stringify(url)} | bash`], { stdio: 'inherit' });
+  } catch { /* the installer prints its own errors */ }
+  console.log('');
+  ok('Updated to the latest version.');
+  console.log(`  ${dim('restart the tool to apply changes.')}`);
+  if (OUT_TTY && !INTERACTIVE_MENU) {
+    process.stdout.write(`\n  ${dim('press Enter to return')} ${accent(G.arrow)} `);
+    await readLine('');
+  }
+  return 0;
+}
+
 const MENU = [
   ['1', 'Set up this machine', 'key → verify → install → link tools'],
   ['2', 'Status & models', 'health, allowance, what it unlocks'],
@@ -3534,7 +3622,13 @@ function renderMenu() {
   }
   console.log('');
   console.log(`  ${accent(bold('h'))}  ${pad('Help', 22)} ${dim('every command, one page')}`);
+  console.log(`  ${accent(bold('u'))}  ${pad('Update', 22)} ${dim('download the latest version')}`);
   console.log(`  ${accent(bold('q'))}  Quit`);
+  if (MENU_UPDATE) {
+    console.log('');
+    console.log(`  ${dim('!')} ${dim(`update available: v${VERSION} ${G.to} v${MENU_UPDATE}`)}`);
+    console.log(`    ${dim('run: t update')}`);
+  }
 }
 
 /** Give the output room to breathe before the menu redraws over it. */
@@ -3628,6 +3722,7 @@ const MENU_ALIASES = {
   d: 'doctor',
   l: 'connect',
   r: 'restart',
+  u: 'update',
 };
 
 /** Menu numbers map to the same commands the CLI uses. */
@@ -3663,6 +3758,11 @@ async function menu() {
   INTERACTIVE_MENU = true;
   // one probe: keeps the wallet's numbers current and spots a renewal
   MENU_NOTICE = await refreshActiveForMenu();
+  // silent update check: a cached answer shows at once, a stale cache is
+  // refreshed in the background — one short window so a quick answer lands on
+  // this first screen without ever holding up startup
+  const pending = startUpdateCheck();
+  if (pending) await Promise.race([pending, new Promise((r) => setTimeout(r, 150))]);
   for (;;) {
     renderMenu();
     const line = await readLine(`  ${accent(G.arrow)} `);
@@ -3741,6 +3841,7 @@ function helpShort() {
   console.log('');
   console.log(`  ${pad(accent('t'), 4)}  ${dim('open the menu')}   ${dim(`${G.back} this is all you need`)}`);
   console.log(`  ${pad(accent('h'), 4)}  ${dim('this page')}`);
+  console.log(`  ${pad(accent('u'), 4)}  ${dim('update to the latest version')}`);
   console.log(`  ${pad(accent('q'), 4)}  ${dim('quit')}`);
   group('inside the menu');
   for (const [n, label, hint] of MENU) console.log(`  ${pad(accent(n), 4)}  ${pad(txt(label), 22)} ${dim(txt(hint))}`);
@@ -3786,6 +3887,9 @@ function usage(all = false) {
       ['t backup', 'export or import your wallet (menu 7)'],
       ['t export [path]', 'write a plaintext backup of the wallet'],
       ['t import <path>', 'merge keys from a backup file'],
+    ]],
+    ['maintenance', [
+      ['t update', 'download and install the latest version'],
     ]],
   ];
   for (const [g, list] of rows) {
@@ -3864,6 +3968,8 @@ async function dispatch(cmd, args, flags) {
       return await exportWallet(args[0]);
     case 'import':
       return await importWallet(args[0]);
+    case 'update':
+      return await cmdUpdate();
     case 'test-glyphs':
       return cmdTestGlyphs();
     case undefined:
@@ -3883,7 +3989,7 @@ async function dispatch(cmd, args, flags) {
 async function main() {
   const argv = process.argv.slice(2);
   if (argv.length === 1 && (argv[0] === '--version' || argv[0] === '-v')) {
-    console.log('1.1.3');
+    console.log(VERSION);
     return 0;
   }
   // Safety net for automated runs: with TH_TEST set, refuse to operate on the

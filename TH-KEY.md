@@ -424,6 +424,7 @@ input, so scripts never hang.
 | `t backup` | export or import the wallet (menu 7) |
 | `t export [path]` | write a plaintext backup of the wallet |
 | `t import <path>` | merge keys from a backup file into the wallet |
+| `t update` | download and install the latest version |
 | `t help [--all]` | the short page / every command |
 
 Flags: `--dry-run` `--yes` `--force` `--connect` `--keep-old` `--no-history`

@@ -5,8 +5,8 @@
 # Idempotent: safe to run twice. No sudo, no system-wide writes — everything
 # lands under $HOME (or $PREFIX/bin on Termux). Requires Node.js 22+.
 #
-# Pure bash + coreutils only (curl, wc, date, stty, mv, tr, grep, cut, sleep).
-#
+# Pure bash + coreutils only. All temporary files live under
+# $HOME/.tokenharbor/tmp (mode 700), never under $PREFIX/tmp.
 set -euo pipefail
 
 REPO="7sn-17/tokenharbor-key"
@@ -14,7 +14,6 @@ SCRIPT_URL="https://raw.githubusercontent.com/${REPO}/main/th-key"
 DOCS_URL="https://raw.githubusercontent.com/${REPO}/main/TH-KEY.md"
 
 # ── colours ──────────────────────────────────────────────────────────────────
-# Follow NO_COLOR and a non-tty pipe; TH_FORCE_COLOR forces them for tests.
 USE_COLOR=0
 if [ -n "${TH_FORCE_COLOR:-}" ] || { [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; }; then USE_COLOR=1; fi
 if [ "$USE_COLOR" = 1 ]; then
@@ -25,21 +24,7 @@ else
   C_GREEN=''; C_YELLOW=''; C_MAGENTA=''; C_CYAN=''
 fi
 
-# ── progress-bar helpers ─────────────────────────────────────────────────────
-now_ms() {
-  if [ -n "${EPOCHREALTIME:-}" ]; then
-    local s="${EPOCHREALTIME}"
-    printf '%s' "$(( ${s%.*} * 1000 + 10#${s#*.} / 1000 ))"
-  else
-    local t
-    t="$(date +%s%N 2>/dev/null || true)"
-    case "$t" in
-      ''|*[!0-9]*) printf '%s' "$(( $(date +%s) * 1000 ))" ;;
-      *) printf '%s' "$(( t / 1000000 ))" ;;
-    esac
-  fi
-}
-
+# ── helpers ──────────────────────────────────────────────────────────────────
 term_cols() {
   local c="${COLUMNS:-}"
   if [ -z "$c" ]; then
@@ -60,12 +45,33 @@ human_size() {
   fi
 }
 
+# Content-Length for one URL (0 when unknown).
+remote_size() {
+  local url="$1" n
+  n="$(curl -fsSLI "$url" 2>/dev/null | tr -d '\r' | grep -i '^content-length:' | tail -n1 | cut -d' ' -f2 || true)"
+  case "$n" in ''|*[!0-9]*) n=0;; esac
+  printf '%s' "$n"
+}
+
+# ── one bar for the whole install (cumulative over every file) ───────────────
+BAR_TOTAL=0
+BAR_DONE=0
+BAR_SPEED=0
+BAR_LAST_T=0
+BAR_LAST_B=0
+BAR_SPIN=0
+
 # One seamless line: the same glyph for the whole bar, split only by colour.
 render_bar() {
-  local pct="$1" bytes="$2" total="$3" speed="$4" spin="$5" bar="$6" sep="$7"
-  local cols prefix suffix barw filled fpad epad sz tot sp line
+  local pct="$1" done="$2" total="$3" speed="$4"
+  local ascii=0; [ "${TH_ASCII:-}" = 1 ] && ascii=1
+  local bar='━' sep='·'
+  local -a spins=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏)
+  if [ "$ascii" = 1 ]; then bar='='; sep='-'; spins=('|'); fi
+  local spin="${spins[$(( BAR_SPIN % ${#spins[@]} ))]}"
+  local cols sz tot sp prefix suffix barw filled fpad epad line
   cols="$(term_cols)"
-  sz="$(human_size "$bytes")"
+  sz="$(human_size "$done")"
   if [ "${total:-0}" -gt 0 ]; then tot="$(human_size "$total")"; else tot="?"; fi
   sp="$(human_size "$speed")/s"
   prefix="${spin}  ${pct}%  "
@@ -76,59 +82,42 @@ render_bar() {
   filled=$(( pct * barw / 100 ))
   [ "$filled" -lt 0 ] && filled=0
   [ "$filled" -gt "$barw" ] && filled=$barw
-  printf -v fpad '%*s' "$filled" ''
-  fpad="${fpad// /$bar}"
-  printf -v epad '%*s' "$(( barw - filled ))" ''
-  epad="${epad// /$bar}"
+  printf -v fpad '%*s' "$filled" ''; fpad="${fpad// /$bar}"
+  printf -v epad '%*s' "$(( barw - filled ))" ''; epad="${epad// /$bar}"
   line="${C_CYAN}${spin}${C_RESET}  ${C_BOLD}${pct}%${C_RESET}  ${C_GREEN}${fpad}${C_DIM}${epad}${C_RESET} ${C_YELLOW}${sz} / ${tot}${C_RESET} ${C_DIM}${sep}${C_RESET} ${C_MAGENTA}${sp}${C_RESET}"
   printf '\r\033[K%s' "$line"
+  BAR_SPIN=$(( BAR_SPIN + 1 ))
 }
 
-# Download $1 to $2, streaming a single-line progress bar to stdout.
-download_with_bar() {
+# Download $1 to $2, advancing the shared cumulative bar.
+download_one() {
   local url="$1" dest="$2"
-  local tmp="${dest}.part.$$"
-  local ascii=0; [ "${TH_ASCII:-}" = 1 ] && ascii=1
-  local -a spin_chars=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏)
-  local bar_char='━' sep='·'
-  if [ "$ascii" = 1 ]; then spin_chars=('|'); bar_char='='; sep='-'; fi
-
-  local total
-  total="$(curl -fsSLI "$url" 2>/dev/null | tr -d '\r' | grep -i '^content-length:' | tail -n1 | cut -d' ' -f2 || true)"
-  case "$total" in ''|*[!0-9]*) total=0;; esac
-
-  curl -fsSL "$url" -o "$tmp" 2>/dev/null &
-  local dlpid=$!
-  local start_bytes spin_i=0 last_t last_b t bytes pct speed=0
-  start_bytes=0
-  last_b=0
-  last_t="$(date +%s)"
-
-  # A download that finishes inside the fast window gets only the 100% line.
+  local dlpid bytes t extra pct
+  curl -fsSL "$url" -o "$dest" 2>/dev/null &
+  dlpid=$!
+  # a download that finishes inside the fast window gets no animation
   sleep 0.15
   if kill -0 "$dlpid" 2>/dev/null; then
     while kill -0 "$dlpid" 2>/dev/null; do
-      bytes="$(wc -c < "$tmp" 2>/dev/null || echo 0)"
+      bytes="$(wc -c < "$dest" 2>/dev/null || echo 0)"
+      extra="$bytes"
       t="$(date +%s)"
-      if [ "$t" -gt "$last_t" ]; then speed=$(( bytes - last_b )); last_t="$t"; last_b="$bytes"; fi
-      if [ "$total" -gt 0 ]; then pct=$(( bytes * 100 / total )); [ "$pct" -gt 100 ] && pct=100; else pct=0; fi
-      render_bar "$pct" "$bytes" "$total" "$speed" "${spin_chars[$spin_i]}" "$bar_char" "$sep"
-      spin_i=$(( (spin_i + 1) % ${#spin_chars[@]} ))
+      if [ "$t" -gt "$BAR_LAST_T" ]; then
+        BAR_SPEED=$(( BAR_DONE + extra - BAR_LAST_B ))
+        BAR_LAST_T="$t"; BAR_LAST_B=$(( BAR_DONE + extra ))
+      fi
+      if [ "$BAR_TOTAL" -gt 0 ]; then pct=$(( (BAR_DONE + extra) * 100 / BAR_TOTAL )); [ "$pct" -gt 100 ] && pct=100; else pct=0; fi
+      render_bar "$pct" "$(( BAR_DONE + extra ))" "$BAR_TOTAL" "$BAR_SPEED"
       sleep 0.1
     done
   fi
-
   if ! wait "$dlpid"; then
-    rm -f "$tmp"; printf '\n  download failed — nothing changed\n'
+    rm -f "$dest"
     return 1
   fi
-
-  bytes="$(wc -c < "$tmp" 2>/dev/null || echo 0)"
-  [ "$total" -gt 0 ] || total="$bytes"
-  render_bar 100 "$bytes" "$total" "${speed:-$bytes}" "${spin_chars[0]}" "$bar_char" "$sep"
-  printf '\n'
-  mv "$tmp" "$dest"
-  printf '  %s Download complete\n' "${C_GREEN}✓${C_RESET}"
+  bytes="$(wc -c < "$dest" 2>/dev/null || echo 0)"
+  BAR_DONE=$(( BAR_DONE + bytes ))
+  return 0
 }
 
 main() {
@@ -169,22 +158,37 @@ main() {
     return 1
   fi
 
-  # ── fetch the tool and docs ───────────────────────────────────────────
-  mkdir -p "$bin_dir" "$HOME/.tokenharbor"
+  # ── safe temp dir under $HOME (never $PREFIX/tmp) ─────────────────────
+  local tmp_dir="$HOME/.tokenharbor/tmp"
+  mkdir -p "$bin_dir" "$HOME/.tokenharbor" "$tmp_dir"
+  chmod 700 "$tmp_dir"
 
-  local tmp_key
-  tmp_key="$(mktemp "${TMPDIR:-/tmp}/th-key.XXXXXX")"
-  download_with_bar "$SCRIPT_URL" "$tmp_key"
-  download_with_bar "$DOCS_URL" "$HOME/.tokenharbor/TH-KEY.md"
-  # only replace the live tool once the download is complete and non-empty
-  if [ -s "$tmp_key" ]; then
-    mv "$tmp_key" "$bin_dir/th-key"
+  local key_tmp="$tmp_dir/th-key.$$"
+  local doc_tmp="$tmp_dir/TH-KEY.md.$$"
+
+  # ── one cumulative bar across every file ──────────────────────────────
+  BAR_TOTAL=$(( $(remote_size "$SCRIPT_URL") + $(remote_size "$DOCS_URL") ))
+  if download_one "$SCRIPT_URL" "$key_tmp" && download_one "$DOCS_URL" "$doc_tmp"; then
+    [ "$BAR_TOTAL" -gt 0 ] || BAR_TOTAL="$BAR_DONE"
+    render_bar 100 "$BAR_TOTAL" "$BAR_TOTAL" "$BAR_SPEED"
+    printf '\n'
+    printf '  %s Download complete\n' "${C_GREEN}✓${C_RESET}"
   else
-    rm -f "$tmp_key"
+    rm -f "$key_tmp" "$doc_tmp"
+    printf '\n  download failed — nothing changed\n'
+    return 1
+  fi
+
+  # only replace the live tool once both downloads are complete and non-empty
+  if [ -s "$key_tmp" ]; then
+    mv "$key_tmp" "$bin_dir/th-key"
+  else
+    rm -f "$key_tmp" "$doc_tmp"
     echo "download failed — nothing changed"
     return 1
   fi
   chmod 0700 "$bin_dir/th-key"
+  mv "$doc_tmp" "$HOME/.tokenharbor/TH-KEY.md"
 
   # `t` is the name you actually type; keep it pointing at th-key
   ln -sf th-key "$bin_dir/t"
