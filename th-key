@@ -64,7 +64,7 @@ const { execFileSync } = require('node:child_process');
 
 const HOME = os.homedir();
 const GATEWAY = (process.env.TOKENHARBOR_GATEWAY || 'https://tokenharbor.ai').replace(/\/+$/, '');
-const VERSION = '1.4.0';
+const VERSION = '1.4.1';
 
 // Piping into `head`/`less` closes stdout early; that is not an error.
 for (const stream of [process.stdout, process.stderr]) {
@@ -4443,6 +4443,12 @@ async function proxyActiveId() {
     if (r.ok) {
       const j = await r.json();
       if (j && typeof j.active_id === 'string' && j.active_id) return j.active_id;
+      // Older engines answer with only the masked key (`…K-n5`); the tail is
+      // plenty to find the matching wallet entry.
+      if (j && typeof j.active === 'string' && j.active) {
+        const frag = j.active.replace(/^…/, '').trim();
+        if (frag) return frag;
+      }
     }
   } catch { /* the engine is not answering — fall through to its state file */ }
   const st = proxyState() || {};
