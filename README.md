@@ -1,12 +1,17 @@
-# Token Harbor Key Manager
+# KeyFlow Key Manager
 
 ![platform](https://img.shields.io/badge/platform-Termux%20%7C%20Linux%20%7C%20macOS%20%7C%20Windows-blue)
 ![runtime](https://img.shields.io/badge/runtime-Node.js%2022%2B-green)
 ![license](https://img.shields.io/badge/license-MIT-lightgrey)
 
-Manage multiple Token Harbor keys from a beautiful terminal menu. Run a local
+Manage multiple KeyFlow keys from a beautiful terminal menu. Run a local
 auto-rotating proxy, switch keys, track live quotas, and erase stale keys from
 every file, log, and the opencode database — all from one screen.
+
+The command is **`kf`** (full name **`keyflow`**). Data lives in **`~/.keyflow/`**.
+Upgrading from the old `th-key` / Token Harbor? The first run copies
+`~/.tokenharbor/` into `~/.keyflow/` (renaming `TH-KEY.md` → `KEYFLOW.md`) and
+leaves the old directory in place as a backup.
 
 ---
 
@@ -19,15 +24,15 @@ every file, log, and the opencode database — all from one screen.
 
 ```bash
 pkg install nodejs
-curl -fsSL https://raw.githubusercontent.com/7sn-17/tokenharbor-key/main/install.sh | bash
-source ~/.bashrc && t
+curl -fsSL https://raw.githubusercontent.com/7sn-17/keyflow/main/install.sh | bash
+source ~/.bashrc && kf
 ```
 
 ### Linux / macOS
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/7sn-17/tokenharbor-key/main/install.sh | bash
-source ~/.bashrc && t
+curl -fsSL https://raw.githubusercontent.com/7sn-17/keyflow/main/install.sh | bash
+source ~/.bashrc && kf
 ```
 
 Requires Node.js 22+. The installer checks and tells you how to install it if
@@ -36,17 +41,17 @@ missing.
 ### Windows (PowerShell)
 
 ```powershell
-irm https://raw.githubusercontent.com/7sn-17/tokenharbor-key/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/7sn-17/keyflow/main/install.ps1 | iex
 ```
 
-Then open a new PowerShell window and run `t`.
+Then open a new PowerShell window and run `kf`.
 Requires Node.js 22+ from <https://nodejs.org>.
 
 ### Manual
 
 ```bash
-git clone https://github.com/7sn-17/tokenharbor-key.git
-cd tokenharbor-key
+git clone https://github.com/7sn-17/keyflow.git
+cd keyflow
 ./install.sh
 ```
 
@@ -67,36 +72,36 @@ cd tokenharbor-key
   is wrong.
 - **11 agents supported out of the box** — opencode, Claude Code, Codex CLI,
   Continue, Aider, OpenClaw, pi, omp, Hermes, Qwen Code, CodeBuddy.
-- **Auto-rotator first** — the help leads with `t proxy start` and
-  `t proxy status`. Manual switching (`t switch`, `t set`) lives under an
+- **Auto-rotator first** — the help leads with `kf proxy start` and
+  `kf proxy status`. Manual switching (`kf switch`, `kf set`) lives under an
   “advanced / fallback” heading for when the engine is off.
 - **Automatic shutdown** — on the rare manual switch while opencode is running,
   it offers to stop it, scrub the database, and restart it.
-- **Local rotating proxy** — `t proxy start` runs an OpenAI-compatible proxy on
+- **Local rotating proxy** — `kf proxy start` runs an OpenAI-compatible proxy on
   `127.0.0.1:8080` that spreads traffic across the wallet. The request body is
   buffered, a 429 marks that key spent and retries the identical request with the
   next healthy key in milliseconds, and the stream is piped straight through. A
   stuck upstream gets a clean `504`, tool-calling payloads (`tools`/`functions`)
   forward byte-for-byte and replay unchanged on rotation, many agents can call at
   once, and when every key is spent the client gets a tidy `quota_exceeded` JSON
-  error. `t proxy start` points **every detected agent** — not just opencode — at
+  error. `kf proxy start` points **every detected agent** — not just opencode — at
   the engine (baseURL `127.0.0.1:8080/v1`, key `proxy`) and prints a
   `[1] engine → [2] configuration → [3] ready` step flow; menu 5 does the same.
   Zero-config: a missing `opencode.json` is created for you. Proxy Control and
-  `t proxy status` open with a centred title and render as cards (STATUS ·
+  `kf proxy status` open with a centred title and render as cards (STATUS ·
   TRAFFIC · WALLET HEALTH · ROUTING PIPELINE) joined by flow arrows, sized to the
   real terminal so the borders always close; WALLET HEALTH is the **average**
-  remaining quota across the wallet, not a key count. `t proxy watch` follows the
+  remaining quota across the wallet, not a key count. `kf proxy watch` follows the
   live request log (`✓ 200 / ↻ 429 · key · latency`). Adding a key just joins the
   pool — no switch prompt. The green `●` in My Keys always marks the key the
   engine is serving with right now: My Keys asks the running engine, so it never
   parks the `●` on a spent key while a healthy one is in the pool, and pressing
-  `s` switches the engine to a key instantly, with no restart. `t proxy stop`
+  `s` switches the engine to a key instantly, with no restart. `kf proxy stop`
   restores (or removes) `opencode.json`.
 - **Proxy-centric dashboard** — the main menu shows proxy state (green running /
   red stopped), lifetime request and rotation counts, and `N healthy · M exhausted`
   wallet health at a glance, with the active key in bright cyan. When the proxy
-  is stopped it prints a one-line `→ Tip: run t proxy start` nudge. Doctor checks
+  is stopped it prints a one-line `→ Tip: run kf proxy start` nudge. Doctor checks
   the proxy and each agent's connection.
 
 ## Screenshots
@@ -109,23 +114,23 @@ cd tokenharbor-key
 ## Usage
 
 ```bash
-t          # open the menu — that's all you need
+kf          # open the menu — that's all you need
 ```
 
 The menu is a dashboard: proxy status and request counters on top, wallet health
 below. Type a number `1-5`, or any command name (with or without the leading
-`t`). The menu uses the same dispatcher as the shell, so every subcommand —
+`kf`). The menu uses the same dispatcher as the shell, so every subcommand —
 current or future — works inside the menu automatically.
 
-Direct subcommands are listed under `t help --all` (for example
-`t proxy start` — the local rotating proxy).
+Direct subcommands are listed under `kf help --all` (for example
+`kf proxy start` — the local rotating proxy).
 
 ## What it touches
 
 It may write to:
 
 - `~/.bashrc` (PATH line only)
-- `~/.tokenharbor/*` (config, env, wallet, docs)
+- `~/.keyflow/*` (config, env, wallet, docs)
 - `~/.claude/settings.json`
 - `~/.continue/config.json`
 - `~/.codebuddy/settings.json`

@@ -1,21 +1,21 @@
 #!/usr/bin/env bash
 #
-# Token Harbor key manager — installer for Termux, Linux and macOS.
+# KeyFlow key manager — installer for Termux, Linux and macOS.
 #
 # Idempotent: safe to run twice. No sudo, no system-wide writes — everything
 # lands under $HOME (or $PREFIX/bin on Termux). Requires Node.js 22+.
 #
 # Pure bash + coreutils only. All temporary files live under
-# $HOME/.tokenharbor/tmp (mode 700), never under $PREFIX/tmp.
+# $HOME/.keyflow/tmp (mode 700), never under $PREFIX/tmp.
 set -euo pipefail
 
-REPO="7sn-17/tokenharbor-key"
-SCRIPT_URL="https://raw.githubusercontent.com/${REPO}/main/th-key"
-DOCS_URL="https://raw.githubusercontent.com/${REPO}/main/TH-KEY.md"
+REPO="7sn-17/keyflow"
+SCRIPT_URL="https://raw.githubusercontent.com/${REPO}/main/keyflow"
+DOCS_URL="https://raw.githubusercontent.com/${REPO}/main/KEYFLOW.md"
 
 # ── colours ──────────────────────────────────────────────────────────────────
 USE_COLOR=0
-if [ -n "${TH_FORCE_COLOR:-}" ] || { [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; }; then USE_COLOR=1; fi
+if [ -n "${KF_FORCE_COLOR:-}" ] || { [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; }; then USE_COLOR=1; fi
 if [ "$USE_COLOR" = 1 ]; then
   C_RESET=$'\033[0m'; C_BOLD=$'\033[1m'; C_DIM=$'\033[2m'
   C_GREEN=$'\033[32m'; C_YELLOW=$'\033[33m'; C_MAGENTA=$'\033[35m'; C_CYAN=$'\033[36m'
@@ -76,7 +76,7 @@ BAR_SPIN=0
 # One seamless line: the same glyph for the whole bar, split only by colour.
 render_bar() {
   local pct="$1" done="$2" total="$3" speed="$4"
-  local ascii=0; [ "${TH_ASCII:-}" = 1 ] && ascii=1
+  local ascii=0; [ "${KF_ASCII:-}" = 1 ] && ascii=1
   local bar='━' sep='·'
   local -a spins=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏)
   if [ "$ascii" = 1 ]; then bar='='; sep='-'; spins=('|'); fi
@@ -139,7 +139,7 @@ main() {
     bin_dir="$PREFIX/bin"                       # Termux
     is_termux=1
   else
-    bin_dir="$HOME/.tokenharbor/bin"            # Linux / macOS
+    bin_dir="$HOME/.keyflow/bin"                # Linux / macOS
   fi
 
   # rc file the user actually sources + the restart hint
@@ -178,13 +178,13 @@ main() {
   fi
 
   # ── safe temp dir under $HOME (never $PREFIX/tmp) ─────────────────────
-  local tmp_dir="$HOME/.tokenharbor/tmp"
+  local tmp_dir="$HOME/.keyflow/tmp"
   if ! mkdir -p "$bin_dir" 2>/dev/null; then
     echo "error: cannot create $bin_dir"
     return 1
   fi
-  if ! mkdir -p "$HOME/.tokenharbor" 2>/dev/null; then
-    echo "error: cannot create $HOME/.tokenharbor"
+  if ! mkdir -p "$HOME/.keyflow" 2>/dev/null; then
+    echo "error: cannot create $HOME/.keyflow"
     return 1
   fi
   if ! mkdir -p "$tmp_dir" 2>/dev/null || [ ! -d "$tmp_dir" ] || [ ! -w "$tmp_dir" ]; then
@@ -193,8 +193,8 @@ main() {
   fi
   chmod 700 "$tmp_dir" 2>/dev/null || true
 
-  local key_tmp="$tmp_dir/th-key.$$"
-  local doc_tmp="$tmp_dir/TH-KEY.md.$$"
+  local key_tmp="$tmp_dir/keyflow.$$"
+  local doc_tmp="$tmp_dir/KEYFLOW.md.$$"
 
   # ── one cumulative bar across every file ──────────────────────────────
   BAR_TOTAL=$(( $(remote_size "$SCRIPT_URL") + $(remote_size "$DOCS_URL") ))
@@ -210,30 +210,32 @@ main() {
 
   # only replace the live tool once both downloads are complete and non-empty
   if [ -s "$key_tmp" ]; then
-    mv "$key_tmp" "$bin_dir/th-key"
+    mv "$key_tmp" "$bin_dir/keyflow"
   else
     rm -f "$key_tmp" "$doc_tmp"
     echo "download failed — nothing changed"
     return 1
   fi
-  chmod 0700 "$bin_dir/th-key"
-  mv "$doc_tmp" "$HOME/.tokenharbor/TH-KEY.md"
+  chmod 0700 "$bin_dir/keyflow"
+  mv "$doc_tmp" "$HOME/.keyflow/KEYFLOW.md"
 
-  # `t` is the name you actually type; keep it pointing at th-key
-  ln -sf th-key "$bin_dir/t"
+  # `kf` is the command you type; `keyflow` is the tool's full name. Install
+  # both, and clear out any leftovers from the old `t` / `th-key` install.
+  rm -f "$bin_dir/t" "$bin_dir/th-key"
+  ln -sf keyflow "$bin_dir/kf"
 
   # ── add bin_dir to PATH, once ─────────────────────────────────────────
   if [ -f "$rc_file" ] && grep -qF "$bin_dir" "$rc_file"; then
     : # already on PATH — leave it alone
   else
-    printf '\n# tokenharbor key manager\nexport PATH="%s:$PATH"\n' "$bin_dir" >> "$rc_file"
+    printf '\n# keyflow key manager\nexport PATH="%s:$PATH"\n' "$bin_dir" >> "$rc_file"
   fi
 
   printf '\n'
   printf '  %s\n' "${C_BOLD}${C_GREEN}✓ Installed successfully!${C_RESET}"
   printf '\n'
   printf '  To use it now, run:\n'
-  printf '    %s\n' "${C_BOLD}${C_CYAN}source ~/${rc_name} && t${C_RESET}"
+  printf '    %s\n' "${C_BOLD}${C_CYAN}source ~/${rc_name} && kf${C_RESET}"
   printf '\n'
   printf '  %s\n' "${C_DIM}${restart_msg}${C_RESET}"
 }

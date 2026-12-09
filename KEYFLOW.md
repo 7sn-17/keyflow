@@ -1,22 +1,29 @@
-# th-key — Token Harbor key manager
+# keyflow — KeyFlow key manager
 
-`~/.tokenharbor/bin/th-key` (on PATH, so just `th-key`).
+`~/.keyflow/bin/keyflow` (on PATH, so just `keyflow`).
 
 Swaps the gateway API key everywhere it is written, then erases the old one from
 every place it was ever copied. Node ≥ 22 only, no dependencies (nothing from
 npm — the standard library, including `node:sqlite`).
 
-Two names, one program: `th-key` and `t` (a symlink in `~/.tokenharbor/bin`, on
-PATH). `t status`, `t rotate …`, everything.
+Two names, one program: `keyflow` and `kf` (a symlink in `~/.keyflow/bin`, on
+PATH). `kf status`, `kf rotate …`, everything.
 
-**Just type `t`.** The menu is the product; the subcommands exist so scripts (and
+**Just type `kf`.** The menu is the product; the subcommands exist so scripts (and
 the menu itself) can call the same code.
+
+> **Upgrading from `th-key` / Token Harbor?** The first run of `kf` copies
+> `~/.tokenharbor/` into `~/.keyflow/` — every file, with `TH-KEY.md` renamed to
+> `KEYFLOW.md` — and leaves the old directory untouched as a backup. From then on
+> the tool reads and writes `~/.keyflow/` only. The old `t` and `th-key` commands
+> are replaced by `kf` (short) and `keyflow` (the full name); the installer removes
+> the old executables so they cannot linger.
 
 ## Menu
 
 ```
   ╭──────────────────────────────────────────────────────────────╮
-  │  Token Harbor · Auto-Rotator                                 │
+  │  KeyFlow · Auto-Rotator                                      │
   ╰──────────────────────────────────────────────────────────────╯
   ● Proxy    Running (127.0.0.1:8080)   Requests: 142 · Rotations: 3
   ● Wallet   5 healthy · 3 exhausted    Active: thk_live_…K-n5
@@ -36,28 +43,28 @@ the menu itself) can call the same code.
 
 The menu is a dashboard. The **Proxy** row leads with a green `●` while the
 engine is up (red `○` when stopped) and shows the listener plus the lifetime
-request/rotation counters (from `~/.tokenharbor/proxy-stats.json`). The
+request/rotation counters (from `~/.keyflow/proxy-stats.json`). The
 **Wallet** row leads with a green `●` while any key is healthy, then counts
 `N healthy · M exhausted` and names the **Active** key in bright cyan. Health is
 read from each key's `last_used_pct` in `keys.json` — the same number My Keys
 shows — so a live 429 is written back and the two screens never disagree. The
-longer command tail lives behind `h` and `t help --all`.
+longer command tail lives behind `h` and `kf help --all`.
 
 Inside the menu you can type a **number** or **any command name** — with or
-without the leading `t`. The menu uses the **same dispatcher as the shell**, so
+without the leading `kf`. The menu uses the **same dispatcher as the shell**, so
 every subcommand — current or future — works inside the menu automatically,
 with nothing to keep in sync:
 
 ```
   2                 run that menu item
   status            run the status command
-  t status          the same thing
+  kf status          the same thing
   verify            run it, then come straight back to the menu
   purge --yes       flags work too
   q                 quit
 ```
 
-There is no list of command names in the menu code: whatever `t <cmd>` accepts
+There is no list of command names in the menu code: whatever `kf <cmd>` accepts
 on the command line is accepted at the prompt. If you add a subcommand
 tomorrow, it is reachable from the menu the same day.
 
@@ -66,7 +73,7 @@ tomorrow, it is reachable from the menu the same day.
 - **1 Proxy Control** — stopped: offers to start; running: shows four **cards**
   (STATUS, TRAFFIC, WALLET HEALTH, ROUTING PIPELINE — side by side on a wide
   terminal, stacked when narrow) and offers **watch** (last few requests), stop
-  or restart. The continuous stream itself is `t proxy watch` (below).
+  or restart. The continuous stream itself is `kf proxy watch` (below).
 - **2 My Keys** — the pool: add/remove/rename and per-key quotas. The green
   **●** always marks the key the engine is using **right now** — My Keys asks the
   running engine for its active key and puts the `●` there, so it never sits on a
@@ -78,7 +85,7 @@ tomorrow, it is reachable from the menu the same day.
 - **3 Doctor** — the auto-rotator, in one card: **proxy engine** (running?),
   **opencode config** (pointed at it?), **active key** (valid?), **wallet depth**
   (enough healthy keys?), and **leftovers**. When stale keys are found, Doctor
-  offers to purge them in place (the CLI equivalent is still `t purge`).
+  offers to purge them in place (the CLI equivalent is still `kf purge`).
 - **4 Backup & Restore** — export or import the wallet.
 - **5 Setup & Link** — (re)writes the agent configs and points `opencode.json` at
   the proxy. It does **not** start the proxy; that is Proxy Control's job.
@@ -104,21 +111,21 @@ piped there is no prompt at all.
 Multi-step screens (`switch`, `add`) print one step at a time as a small tree:
 `[1] …`, a `│` spine, then `╰─▶ [2]` on the same line as the next marker, so
 each step bends into the next. Only the step you are on is shown. With
-`TH_ASCII=1` the same shape uses `+ | - >`. If a glyph renders as a box or a
-blank, `t test-glyphs` prints every glyph the tool draws, with its code point.
+`KF_ASCII=1` the same shape uses `+ | - >`. If a glyph renders as a box or a
+blank, `kf test-glyphs` prints every glyph the tool draws, with its code point.
 
 Press a number (or the command name: `status`, `setup`, `doctor`, …). After an
 action the menu waits for **Enter** before redrawing, so you can read the output
-instead of watching it scroll past. `h` shows the short help page; `t help --all`
+instead of watching it scroll past. `h` shows the short help page; `kf help --all`
 lists every subcommand with its flags.
 
 ## Setup (the whole first run)
 
 ```
-  Token Harbor · setup                                   key → tools → restart
+  KeyFlow · setup                                   key → tools → restart
   ──────────────────────────────────────────────────────────────────────────
 
-  Paste your Token Harbor key
+  Paste your KeyFlow key
   paste key ❯
   checking thk_live_… — nothing is written until it passes
   ✓  accepted by gateway    95 models
@@ -132,10 +139,10 @@ Then it installs the key, links every AI tool it can find and offers to stop
 whatever is running so the next launch reads the new config:
 
 ```bash
-t setup                       # key already installed → refresh + link + restart
-t setup thk_live_NEW...       # install this one, then link
-t setup --fresh               # always ask for a key, even if one is installed
-t setup --dry-run             # preview only; links and restarts nothing
+kf setup                       # key already installed → refresh + link + restart
+kf setup thk_live_NEW...       # install this one, then link
+kf setup --fresh               # always ask for a key, even if one is installed
+kf setup --dry-run             # preview only; links and restarts nothing
 ```
 
 `setup` is safe to re-run: with a working key it never asks for one again.
@@ -143,7 +150,7 @@ t setup --dry-run             # preview only; links and restarts nothing
 ## Status & models
 
 ```
-  Token Harbor · status                                    #9c9d10acfe
+  KeyFlow · status                                    #9c9d10acfe
   ──────────────────────────────────────────────────────────────────
   key         thk_live_lds…ktFE
   gateway     tokenharbor.ai
@@ -158,12 +165,12 @@ t setup --dry-run             # preview only; links and restarts nothing
   · mimo-v2.6-flash:free
 ```
 
-`t status --json` prints the same facts as JSON (including `left_pct`), and
-`t models --all` lists every route, not just the free ones.
+`kf status --json` prints the same facts as JSON (including `left_pct`), and
+`kf models --all` lists every route, not just the free ones.
 
 ## My keys (the wallet)
 
-`~/.tokenharbor/keys.json` (mode `0600`) holds one entry per key you own:
+`~/.keyflow/keys.json` (mode `0600`) holds one entry per key you own:
 
 ```json
 {
@@ -196,7 +203,7 @@ Every row carries a reset column on the right (`6d · Dec 13`). A 429 uses the
 that key's own `last_reset` in keys.json, and only then to `· unknown`. No
 estimates and no borrowing from another key. A 200 uses its own header, falling
 back to `last_reset`. Invalid/revoked keys show `· —`. A 429 never blocks
-`t add` or `t check`: both print `✓ key is valid (currently exhausted)` and let
+`kf add` or `kf check`: both print `✓ key is valid (currently exhausted)` and let
 the key into the wallet.
 
 Actions on an inactive key (pick its letter):
@@ -223,15 +230,15 @@ switch first.
 | `purge` | untouched | erased, unless it is in the wallet | untouched |
 | `verify` | untouched | exit 1 only for keys **outside** the wallet | untouched |
 
-So a key you keep in the wallet is treated as intentional: `t verify` stays
-quiet about it and `t purge` will not scrub it. `t rotate` is the full
+So a key you keep in the wallet is treated as intentional: `kf verify` stays
+quiet about it and `kf purge` will not scrub it. `kf rotate` is the full
 replacement — it does what `switch` does and also drops the old key.
 
 After a `switch`, `rotate`, or an `add` that you activate, if `opencode` is
 installed and running the tool runs `opencode service restart` (10 s timeout) so
 its daemon reloads the key without closing the TUI. If the command is missing or
 fails, it prints the fallback and offers the usual exit/reopen. Set
-`TH_NO_OPENCODE_RESTART=1` to skip the automatic restart.
+`KF_NO_OPENCODE_RESTART=1` to skip the automatic restart.
 
 ### Quotas
 
@@ -255,12 +262,12 @@ When the active key's recorded usage was ≥95% before its reset time and is now
 ```
 
 This happens on demand, when you open the tool. There is no daemon, no polling
-and no background check — if `t` is not open, nothing happens.
+and no background check — if `kf` is not open, nothing happens.
 
 ## Linking tools
 
 Detects AI tools two ways — the config directory *and* the binary on `PATH` —
-then hands them to the official linker with the key **pinned** to the one `t`
+then hands them to the official linker with the key **pinned** to the one `kf`
 manages (the CLI otherwise prefers `$TOKENHARBOR_API_KEY`, which could link a
 different key). The CLI's own output is captured; the screen you see is the
 tool's own completion box.
@@ -269,7 +276,7 @@ When it finishes you get one box, not a wall of per-agent lines:
 
 ```
   ╭──────────────────────────────────────────────────────────────╮
-  │  Token Harbor · setup complete                               │
+  │  KeyFlow · setup complete                                    │
   ╰──────────────────────────────────────────────────────────────╯
 
     ✓ 10 agents configured
@@ -281,23 +288,23 @@ When it finishes you get one box, not a wall of per-agent lines:
 
      open a NEW terminal — every tool is ready to use
 
-     t agents     see how to launch each one
-     t help       every command, one page
+     kf agents     see how to launch each one
+     kf help       every command, one page
 ```
 
 ```bash
-t agents                 # what is actually installed on this machine
-t agents --all           # everything the tool supports, missing ones dimmed
-t agents --json          # the same rows, machine-readable
-t connect                # everything detected
-t connect codex          # one tool
-t restart                # stop running tools so the next launch reloads
+kf agents                 # what is actually installed on this machine
+kf agents --all           # everything the tool supports, missing ones dimmed
+kf agents --json          # the same rows, machine-readable
+kf connect                # everything detected
+kf connect codex          # one tool
+kf restart                # stop running tools so the next launch reloads
 ```
 
-`t agents` shows only agents actually present on your machine. An agent is
+`kf agents` shows only agents actually present on your machine. An agent is
 listed only when its config directory (or its binary on `PATH`) was really
 found — nothing appears just because the connector knows its name. Use
-`t agents --all` to see everything the tool supports, with the ones you do not
+`kf agents --all` to see everything the tool supports, with the ones you do not
 have dimmed at the bottom.
 
 ```
@@ -316,7 +323,7 @@ a script sees exactly what the table shows.
 Exit code is 0 when every linked tool's config looks right, 1 when one is broken.
 
 **CodeBuddy** (`~/.codebuddy/settings.json`) is supported natively in this tool:
-the official connector does not ship it, so `t` merges its own `env` block into
+the official connector does not ship it, so `kf` merges its own `env` block into
 that file — `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `ANTHROPIC_BASE_URL`,
 `ANTHROPIC_AUTH_TOKEN` — keeping every other setting exactly as it was. CodeBuddy
 merges `settings.json.env` into its process environment at startup, so the key
@@ -355,10 +362,10 @@ happens. If you run the purge from *inside* opencode, it says so plainly.
 re-checks the key you are keeping; if that key is rejected it refuses.
 
 ```bash
-t purge                  # ask first
-t purge --yes            # no prompts (stops tools, does not restart them)
-t purge --dry-run        # show what would change, touch nothing
-t purge --force          # scrub even while opencode runs (you have been warned)
+kf purge                  # ask first
+kf purge --yes            # no prompts (stops tools, does not restart them)
+kf purge --dry-run        # show what would change, touch nothing
+kf purge --force          # scrub even while opencode runs (you have been warned)
 ```
 
 ## Doctor
@@ -370,7 +377,7 @@ wrong (offering to clean up leftovers in place).
 
 ```
   ╭──────────────────────────────────────────────────────────────╮
-  │                          Token Harbor · doctor               │
+  │                       KeyFlow · doctor                       │
   ╰──────────────────────────────────────────────────────────────╯
 
   ✓  proxy engine        running on 127.0.0.1:8080 · 142 req, 3 rotated
@@ -383,7 +390,7 @@ wrong (offering to clean up leftovers in place).
 
   ──────────────────────────────────────────────────────────────
   suggestions
-  → run t → 2 (My Keys) and press 'f' to forget dead keys.
+  → run kf → 2 (My Keys) and press 'f' to forget dead keys.
   → if agents are not responding, run item 5 (Setup & Link).
 ```
 
@@ -393,17 +400,17 @@ works as a one-line health check.
 ## Backup and restore
 
 Menu item **4** exports the whole wallet to one plaintext JSON file, or imports
-keys from one. Direct subcommands for scripts are `t export [path]` and
-`t import <path>`.
+keys from one. Direct subcommands for scripts are `kf export [path]` and
+`kf import <path>`.
 
-**Export** writes `tokenharbor-backup-YYYYMMDD.json` to the phone's Downloads
+**Export** writes `keyflow-backup-YYYYMMDD.json` to the phone's Downloads
 (`~/storage/downloads`) when Termux storage is set up, else `~/Downloads`, else
 `$HOME`. It prints the path, then offers to share the file on Termux with
 Termux:API. There is **no encryption and no passphrase** — the file holds the
 full, unmasked keys in plaintext, so keep it private and never upload it to a
 public place. The file is written atomically at mode `0600`.
 
-**Import** merges keys into `~/.tokenharbor/keys.json` — it never overwrites the
+**Import** merges keys into `~/.keyflow/keys.json` — it never overwrites the
 active key and never removes an existing one. It accepts the export format
 (`{version, exported_at, keys}`) and a bare array of entries. Before writing it
 copies the wallet to `keys.json.bak.<unix_ts>` (mode `0600`); a repeat import
@@ -419,7 +426,7 @@ opens the F-Droid APK page
 (`https://f-droid.org/repo/com.termux.api_1002.apk`), waits for you to install
 it, then runs `pkg install termux-api -y`. Decline and the flow continues with
 the filesystem-only fallback. On Linux, macOS and Windows there is no wizard —
-`t export` writes to `~/Downloads` (or `$HOME`) and `t import <path>` reads the
+`kf export` writes to `~/Downloads` (or `$HOME`) and `kf import <path>` reads the
 file you name.
 
 ## What gets written (before it is written)
@@ -432,7 +439,7 @@ Every write shows a masked, line-level preview and asks once:
   -  export TOKENHARBOR_API_KEY="thk_live_…kSH4"
   +  export TOKENHARBOR_API_KEY="thk_live_…ktFE"
 
-  ~/.tokenharbor/config.json
+  ~/.keyflow/config.json
   ──────────────────────────────────────────────
   -    "key": "thk_live_…kSH4",
   +    "key": "thk_live_…ktFE",
@@ -459,81 +466,81 @@ If any of the first three fail, **nothing is written** — no config is edited, 
 old key destroyed, exit code 1. That applies to `check`, `set`, `rotate`, `purge`
 and `setup`.
 
-When output is not a terminal, `t` prints the help page instead of waiting for
+When output is not a terminal, `kf` prints the help page instead of waiting for
 input, so scripts never hang.
 
 ## Commands (for scripts)
 
 | Command | What it does |
 |---|---|
-| `t` | open the menu |
-| `t setup [KEY]` | verify → install → link tools → restart, in one pass |
-| `t doctor` | check the auto-rotator and every link (exit 1 if anything is broken) |
-| `t status [--json]` | proxy state first, then key health, plan, allowance, reset time |
-| `t models [--all] [--json]` | models the key can use, free routes first |
-| `t usage [--json]` | just the allowance numbers |
-| `t agents [--all]` | every AI tool: installed / linked |
-| `t connect [id…]` | wire the tools into the proxy (or named ones) |
-| `t restart` | stop running tools so they reload the config |
-| `t audit [--json]` | inventory: every file and db row holding a `thk_` key |
-| `t check <KEY>` | pre-flight; says if the key is ready for the proxy pool |
-| `t add` | add a key to the pool (no switch prompt when the proxy runs) |
-| `t set <KEY>` | advanced: pre-flight, preview, install (keeps the old key) |
-| `t rotate <KEY>` | advanced: check + install + purge + verify |
-| `t switch` | advanced/fallback: use one key directly when the proxy is off |
-| `t purge` | erase stale keys (stops opencode first; gated on the current key) |
-| `t verify` | exit 1 if any key other than the current one survives |
-| `t backup` | export or import the wallet (menu 4) |
-| `t export [path]` | write a plaintext backup of the wallet |
-| `t import <path>` | merge keys from a backup file into the wallet |
-| `t update` | download and install the latest version |
-| `t proxy start` | start the auto-rotator on `127.0.0.1:8080` |
-| `t proxy status` | engine state, listener, active key |
-| `t proxy watch` | follow requests live — status, key, latency |
-| `t proxy stop` | stop the proxy and restore `opencode.json` |
-| `t help [--all]` | the short page / every command |
+| `kf` | open the menu |
+| `kf setup [KEY]` | verify → install → link tools → restart, in one pass |
+| `kf doctor` | check the auto-rotator and every link (exit 1 if anything is broken) |
+| `kf status [--json]` | proxy state first, then key health, plan, allowance, reset time |
+| `kf models [--all] [--json]` | models the key can use, free routes first |
+| `kf usage [--json]` | just the allowance numbers |
+| `kf agents [--all]` | every AI tool: installed / linked |
+| `kf connect [id…]` | wire the tools into the proxy (or named ones) |
+| `kf restart` | stop running tools so they reload the config |
+| `kf audit [--json]` | inventory: every file and db row holding a `thk_` key |
+| `kf check <KEY>` | pre-flight; says if the key is ready for the proxy pool |
+| `kf add` | add a key to the pool (no switch prompt when the proxy runs) |
+| `kf set <KEY>` | advanced: pre-flight, preview, install (keeps the old key) |
+| `kf rotate <KEY>` | advanced: check + install + purge + verify |
+| `kf switch` | advanced/fallback: use one key directly when the proxy is off |
+| `kf purge` | erase stale keys (stops opencode first; gated on the current key) |
+| `kf verify` | exit 1 if any key other than the current one survives |
+| `kf backup` | export or import the wallet (menu 4) |
+| `kf export [path]` | write a plaintext backup of the wallet |
+| `kf import <path>` | merge keys from a backup file into the wallet |
+| `kf update` | download and install the latest version |
+| `kf proxy start` | start the auto-rotator on `127.0.0.1:8080` |
+| `kf proxy status` | engine state, listener, active key |
+| `kf proxy watch` | follow requests live — status, key, latency |
+| `kf proxy stop` | stop the proxy and restore `opencode.json` |
+| `kf help [--all]` | the short page / every command |
 
 Flags: `--dry-run` `--yes` `--force` `--connect` `--keep-old` `--no-history`
 `--no-sqlite` `--no-refill` `--keep-backups` `--fresh` `--all` `--json`
 
-Environment: `NO_COLOR=1` disables colour, `TH_ASCII=1` falls back to ASCII
+Environment: `NO_COLOR=1` disables colour, `KF_ASCII=1` falls back to ASCII
 glyphs, `COLUMNS` sets the width (wrapped at `min(78, COLUMNS)`),
 `TOKENHARBOR_GATEWAY` points the tool at another gateway (used by tests),
-`TH_DEBUG=1` prints the tty detection to stderr on startup
+`KF_DEBUG=1` prints the tty detection to stderr on startup
 (`stdin.isTTY=… stdout.isTTY=… tty.isatty(0)=…`).
 
 Input is read through one long-lived `readline` interface. That matters: merely
 touching `process.stdin` puts a tty into non-blocking mode, so a hand-rolled
 `fs.readSync(0, …)` comes back `0`/`EAGAIN` before you type — which looks exactly
-like Ctrl-D. If the menu ever closes on its own, run `TH_DEBUG=1 t` and check
+like Ctrl-D. If the menu ever closes on its own, run `KF_DEBUG=1 kf` and check
 that `IN_TTY`/`OUT_TTY` are true.
 
 ## Typical run
 
 ```bash
-t                              # menu → 2 → + → paste the new key → Enter
+kf                              # menu → 2 → + → paste the new key → Enter
 ```
 
 Or non-interactively:
 
 ```bash
-t rotate thk_live_NEW... --yes  # skip the preview, then purge + verify
-t verify                        # exit 0 when nothing stale is left
+kf rotate thk_live_NEW... --yes  # skip the preview, then purge + verify
+kf verify                        # exit 0 when nothing stale is left
 ```
 
-`t rotate` stops a running opencode for you (asking first) — no need to close it
+`kf rotate` stops a running opencode for you (asking first) — no need to close it
 by hand. Preview anything with `--dry-run`, which touches nothing:
 
 ```bash
-t rotate thk_live_NEW... --dry-run
+kf rotate thk_live_NEW... --dry-run
 ```
 
 ## Files it manages
 
-Live config (rewritten on `set`/`rotate`, kept `0600` under `~/.tokenharbor`):
+Live config (rewritten on `set`/`rotate`, kept `0600` under `~/.keyflow`):
 
-- `~/.tokenharbor/config.json` — `key`
-- `~/.tokenharbor/env.sh` — `TOKENHARBOR_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_AUTH_TOKEN`
+- `~/.keyflow/config.json` — `key`
+- `~/.keyflow/env.sh` — `TOKENHARBOR_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_AUTH_TOKEN`
 - `~/.config/opencode/opencode.json` — `apiKey` (kept as `{env:TOKENHARBOR_API_KEY}`)
 - `~/.continue/config.json`, `~/.claude/settings.json`, `~/.bashrc`
 - `~/.codebuddy/settings.json` — `env.OPENAI_API_KEY`, `env.ANTHROPIC_AUTH_TOKEN`
@@ -541,11 +548,11 @@ Live config (rewritten on `set`/`rotate`, kept `0600` under `~/.tokenharbor`):
 The wallet (`0600`, never scanned for stale keys — it is where they are meant to
 live):
 
-- `~/.tokenharbor/keys.json` — every key you own, active and inactive
+- `~/.keyflow/keys.json` — every key you own, active and inactive
 
 The local proxy adds its own non-secret state:
 
-- `~/.tokenharbor/proxy.json`, `proxy.pid`, `proxy-stats.json`, `proxy.log`
+- `~/.keyflow/proxy.json`, `proxy.pid`, `proxy-stats.json`, `proxy.log`
 - `~/.config/opencode/opencode.json.proxy.bak` — the config from before the proxy
 
 Erased on `purge`:
@@ -569,17 +576,17 @@ x-th-free-used-pct: 0
 x-th-free-resets: 2026-12-15T08:23:38Z
 ```
 
-`t status` sends one 1-token request to a `:free` model and reads them. Left % =
+`kf status` sends one 1-token request to a `:free` model and reads them. Left % =
 `100 - used_pct`. The probe itself costs a few tokens of that allowance, and
 `used_pct` is an integer, so `0` means “under 1%”. Nothing is cached — two
-`t status` runs are two live calls.
+`kf status` runs are two live calls.
 
 ## Local proxy
 
-`t proxy start` runs a small OpenAI-compatible proxy on `127.0.0.1:8080` so one
+`kf proxy start` runs a small OpenAI-compatible proxy on `127.0.0.1:8080` so one
 client can spread its traffic across the whole wallet. It is the first menu
 item: **1 Proxy Control** (start, stop, restart, watch), which — like
-`t proxy status` — opens with a **centred** `Token Harbor · proxy control`
+`kf proxy status` — opens with a **centred** `KeyFlow · proxy control`
 heading under a divider that is exactly as long as the title (never a
 full-width rule), then four rounded **cards** instead of a wall of labels:
 STATUS and TRAFFIC sit side by side, then full-width WALLET HEALTH and ROUTING
@@ -606,25 +613,25 @@ are derived from the real terminal width, so the borders always close.
 - **Adding a key** while the engine runs just says
   `· added to the wallet · the proxy will rotate to it when needed.` — there is
   no switch prompt, because the engine will reach for it on its own. With the
-  engine stopped, add suggests `t proxy start`.
+  engine stopped, add suggests `kf proxy start`.
 - **Tool calling:** the whole body is buffered before forwarding, so payloads
   with `tools`/`functions` are forwarded byte-for-byte — and replayed unchanged
   when a 429 rotates to the next key. Multiple agents can call at once (async
   I/O, one upstream request each), and each buffered body is released the moment
   its response finishes.
 - **Timeouts:** if the gateway accepts the connection but never answers, the
-  engine aborts at `TH_PROXY_TIMEOUT_MS` (default 60s) and returns
+  engine aborts at `KF_PROXY_TIMEOUT_MS` (default 60s) and returns
   `504 Gateway Timeout` — it never waits forever. A socket that dies mid-stream
   is closed quietly and the engine keeps serving the next request.
 - **All keys spent:** the client gets a clean, explicit JSON error OpenCode can
   show:
-  `{"error":{"message":"All Token Harbor keys are exhausted.","type":"quota_exceeded"}}`.
+  `{"error":{"message":"All KeyFlow keys are exhausted.","type":"quota_exceeded"}}`.
 - The **WALLET HEALTH** card is a true fuel gauge: its bar and `N% total quota
   remaining` are the **average** remaining quota across every key (a key with no
   reading yet counts as full), toned green ≥ 50%, yellow ≥ 20%, red below. Six
   keys at 5% can no longer read as a full tank. The second line names the split:
   `(5 active, 3 exhausted)`.
-- **Universal agent setup:** `t proxy start` (and **menu 5 Setup & Link**)
+- **Universal agent setup:** `kf proxy start` (and **menu 5 Setup & Link**)
   detect **every installed agent** and point it at the engine — baseURL
   `http://127.0.0.1:8080/v1`, key `proxy`. opencode gets its provider rewritten;
   every other agent’s config is rewritten field by field (JSON) or with the same
@@ -633,30 +640,30 @@ are derived from the real terminal width, so the borders always close.
   list covers opencode, Claude Code, Codex, CodeBuddy, Continue, Aider, Goose,
   Crush, Qwen Code, OpenClaw, omp, Hermes, pi, Zed and more; anything not
   installed shows `○ (not installed)`.
-- **Progressive output:** `t proxy start` / `t proxy stop` render as a centred
+- **Progressive output:** `kf proxy start` / `kf proxy stop` render as a centred
   header over a `[1] engine → [2] configuration → [3] ready` flow — `✓` for
   success, `·` for neutral — with the actionable hints aligned at the foot.
 - **Zero-config:** if `~/.config/opencode/opencode.json` does not exist,
-  `t proxy start` creates it already pointed at the proxy (and `t proxy stop`
+  `kf proxy start` creates it already pointed at the proxy (and `kf proxy stop`
   removes the file it invented). The original is backed up to
   `opencode.json.proxy.bak` **once** — repeated starts never overwrite it.
-- `t proxy start` restarts the opencode service if it is running and holds a
-  Termux wake-lock. `t proxy stop` kills the engine, restores `opencode.json`
+- `kf proxy start` restarts the opencode service if it is running and holds a
+  Termux wake-lock. `kf proxy stop` kills the engine, restores `opencode.json`
   (and every other agent config it changed, from its `.proxy.bak`), restarts
   opencode, and releases the wake-lock.
 
 ### Request tracking
 
 The engine keeps two lifetime counters — **requests** and **rotations** — and
-writes them to `~/.tokenharbor/proxy-stats.json` (on every request and on stop).
-The dashboard and `t proxy status` read them:
+writes them to `~/.keyflow/proxy-stats.json` (on every request and on stop).
+The dashboard and `kf proxy status` read them:
 
 ```
 requests  142 total · 3 rotated
-log       ~/.tokenharbor/proxy.log
+log       ~/.keyflow/proxy.log
 ```
 
-Every attempt is one line in `~/.tokenharbor/proxy.log`, in the wallet's short
+Every attempt is one line in `~/.keyflow/proxy.log`, in the wallet's short
 form:
 
 ```
@@ -664,7 +671,7 @@ form:
 [2026-12-08T22:14:03.614Z] POST /v1/chat/completions → 200 (key: …BBBB) 340ms
 ```
 
-`t proxy watch` follows that file live — it seeds with the last few requests and
+`kf proxy watch` follows that file live — it seeds with the last few requests and
 then prints each new one as it happens. A green `✓` marks a 2xx, a yellow `↻` a
 429, and the next key is shown after a `──▶`; press `q` (or Ctrl-C) to stop:
 
@@ -674,11 +681,11 @@ then prints each new one as it happens. A green `✓` marks a 2xx, a yellow `↻
 21:04:12  ✓ 200  key: …ktFE  410ms
 ```
 
-`t proxy watch --once` prints the tail and exits (handy in scripts). The
+`kf proxy watch --once` prints the tail and exits (handy in scripts). The
 interactive **1 Proxy Control** screen offers the same snapshot as `w`.
 
-State lives in `~/.tokenharbor/proxy.json` + `proxy.pid`; `TH_PROXY_PORT`
-overrides the port and `TH_PROXY_TIMEOUT_MS` the gateway timeout (tests use
+State lives in `~/.keyflow/proxy.json` + `proxy.pid`; `KF_PROXY_PORT`
+overrides the port and `KF_PROXY_TIMEOUT_MS` the gateway timeout (tests use
 both).
 
 ## Safety model
@@ -690,7 +697,7 @@ both).
   (a truncated key is still a leak and can never be a working credential).
 - A backup is only shredded if it actually holds something other than the
   current key.
-- A process is only signalled when you say so, and it is never one of `t`’s own
+- A process is only signalled when you say so, and it is never one of `kf`’s own
   ancestors.
 
 ## Honest limits
@@ -698,7 +705,7 @@ both).
 1. **Local deletion does not revoke anything.** A key stays valid until it is
    revoked at <https://tokenharbor.ai/dashboard/api-keys>. Scrubbing only
    removes your copies.
-2. **The database scrub needs opencode stopped.** `t purge` offers to stop it;
+2. **The database scrub needs opencode stopped.** `kf purge` offers to stop it;
    `--force` scrubs anyway while it runs, and a live session may write the keys
    straight back — including anything you typed into its prompt.
 3. **`shred` on Android is best-effort.** F2FS/ext4 with flash wear levelling

@@ -1,4 +1,4 @@
-# Token Harbor key manager — installer for Windows PowerShell.
+# KeyFlow key manager — installer for Windows PowerShell.
 #
 # Idempotent: safe to run twice. Everything lands under $env:USERPROFILE —
 # nothing system-wide, no elevation. Requires Node.js 22+.
@@ -8,14 +8,14 @@
 
 $ErrorActionPreference = 'Stop'
 
-$Repo    = '7sn-17/tokenharbor-key'
-$RootDir = Join-Path $env:USERPROFILE '.tokenharbor'
+$Repo    = '7sn-17/keyflow'
+$RootDir = Join-Path $env:USERPROFILE '.keyflow'
 $BinDir  = Join-Path $RootDir 'bin'
 $TmpDir  = Join-Path $RootDir 'tmp'
 
 # ── progress bar ────────────────────────────────────────────────────────────
 $UseColor = -not $env:NO_COLOR
-$Ascii    = ($env:TH_ASCII -eq '1')
+$Ascii    = ($env:KF_ASCII -eq '1')
 $BarChar  = if ($Ascii) { '=' } else { [string][char]0x2501 }   # ━
 $Sep      = if ($Ascii) { '-' } else { [string][char]0x00B7 }   # ·
 $Spins    = if ($Ascii) { @('|') } else { @([char]0x280B, [char]0x2819, [char]0x2839, [char]0x2838, [char]0x283C, [char]0x2834, [char]0x2826, [char]0x2827, [char]0x2807, [char]0x280F) }
@@ -115,7 +115,7 @@ function Get-OneFile([string]$Url, [string]$OutFile) {
     }
 }
 
-function Install-ThKey {
+function Install-KeyFlow {
     $node = Get-Command node.exe -ErrorAction SilentlyContinue
     if (-not $node) {
         Write-Host 'Node.js 22+ is required. Download from https://nodejs.org (LTS), then re-run this installer.'
@@ -134,10 +134,10 @@ function Install-ThKey {
     New-Item -ItemType Directory -Force -Path $RootDir | Out-Null
     New-Item -ItemType Directory -Force -Path $TmpDir  | Out-Null
 
-    $keyUrl = "https://raw.githubusercontent.com/$Repo/main/th-key"
-    $docUrl = "https://raw.githubusercontent.com/$Repo/main/TH-KEY.md"
-    $keyTmp = Join-Path $TmpDir 'th-key.part'
-    $docTmp = Join-Path $TmpDir 'TH-KEY.md.part'
+    $keyUrl = "https://raw.githubusercontent.com/$Repo/main/keyflow"
+    $docUrl = "https://raw.githubusercontent.com/$Repo/main/KEYFLOW.md"
+    $keyTmp = Join-Path $TmpDir 'keyflow.part'
+    $docTmp = Join-Path $TmpDir 'KEYFLOW.md.part'
 
     # one cumulative bar for both files
     $script:BarTotal  = (Get-RemoteSize $keyUrl) + (Get-RemoteSize $docUrl)
@@ -163,13 +163,16 @@ function Install-ThKey {
     Show-Bar 100 $script:BarTotal $script:BarTotal $script:BarSpeed
     Write-Host ''
 
-    Move-Item -Force $keyTmp (Join-Path $BinDir 'th-key')
-    Move-Item -Force $docTmp (Join-Path $RootDir 'TH-KEY.md')
+    Move-Item -Force $keyTmp (Join-Path $BinDir 'keyflow')
+    Move-Item -Force $docTmp (Join-Path $RootDir 'KEYFLOW.md')
 
-    # Two wrappers, same content: `th-key` and the short `t`
-    $wrapper = "@echo off`r`nnode ""%~dp0th-key"" %*`r`n"
-    Set-Content -Path (Join-Path $BinDir 'th-key.cmd') -Value $wrapper -Encoding ASCII
-    Set-Content -Path (Join-Path $BinDir 't.cmd')      -Value $wrapper -Encoding ASCII
+    # Two wrappers, same content: the short `kf` and the tool's full name
+    # `keyflow`. Drop any leftovers from the old `t` / `th-key` install.
+    $wrapper = "@echo off`r`nnode ""%~dp0keyflow"" %*`r`n"
+    Set-Content -Path (Join-Path $BinDir 'keyflow.cmd') -Value $wrapper -Encoding ASCII
+    Set-Content -Path (Join-Path $BinDir 'kf.cmd')      -Value $wrapper -Encoding ASCII
+    Remove-Item (Join-Path $BinDir 'th-key.cmd') -Force -ErrorAction SilentlyContinue
+    Remove-Item (Join-Path $BinDir 't.cmd')      -Force -ErrorAction SilentlyContinue
 
     # Add BinDir to the *User* PATH, once.
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
@@ -184,7 +187,7 @@ function Install-ThKey {
     Write-Host ('  ' + [char]0x2713 + ' Installed successfully!') -ForegroundColor Green
     Write-Host ''
     Write-Host '  To use it, open a new PowerShell window and run:'
-    Write-Host '    t'
+    Write-Host '    kf'
 }
 
-Install-ThKey
+Install-KeyFlow

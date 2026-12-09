@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 /**
- * th-key — Token Harbor key manager.
+ * keyflow — KeyFlow key manager.
  *
  * Swaps the gateway API key everywhere it is written, then erases the old one
  * from every place it was ever copied: agent configs, CLI state, shell rc,
  * shell history, agent logs and the opencode SQLite store.
  *
- * The menu is the product: run `t` and press a number. Every subcommand below
+ * The menu is the product: run `kf` and press a number. Every subcommand below
  * exists so that scripts (and the menu itself) can call the same code.
  *
  * Commands (menu)
@@ -64,7 +64,7 @@ const { execFileSync } = require('node:child_process');
 
 const HOME = os.homedir();
 const GATEWAY = (process.env.TOKENHARBOR_GATEWAY || 'https://tokenharbor.ai').replace(/\/+$/, '');
-const VERSION = '1.4.2';
+const VERSION = '2.0.0';
 
 // Piping into `head`/`less` closes stdout early; that is not an error.
 for (const stream of [process.stdout, process.stderr]) {
@@ -75,10 +75,10 @@ for (const stream of [process.stdout, process.stderr]) {
 }
 
 const P = {
-  thConfig: path.join(HOME, '.tokenharbor', 'config.json'),
-  thEnv: path.join(HOME, '.tokenharbor', 'env.sh'),
-  keysFile: path.join(HOME, '.tokenharbor', 'keys.json'),
-  thBin: path.join(HOME, '.tokenharbor', 'bin'),
+  thConfig: path.join(HOME, '.keyflow', 'config.json'),
+  thEnv: path.join(HOME, '.keyflow', 'env.sh'),
+  keysFile: path.join(HOME, '.keyflow', 'keys.json'),
+  thBin: path.join(HOME, '.keyflow', 'bin'),
   opencode: path.join(HOME, '.config', 'opencode', 'opencode.json'),
   continueCfg: path.join(HOME, '.continue', 'config.json'),
   claudeCfg: path.join(HOME, '.claude', 'settings.json'),
@@ -89,28 +89,74 @@ const P = {
   ocLog: path.join(HOME, '.local', 'share', 'opencode', 'log'),
   ocShell: path.join(HOME, '.local', 'share', 'opencode', 'shell'),
   promptHistory: path.join(HOME, '.local', 'state', 'opencode', 'prompt-history.jsonl'),
-  restartLog: path.join(HOME, '.local', 'share', 'opencode', 'restart-th.log'),
-  proxyPid: path.join(HOME, '.tokenharbor', 'proxy.pid'),
-  proxyState: path.join(HOME, '.tokenharbor', 'proxy.json'),
-  proxyStats: path.join(HOME, '.tokenharbor', 'proxy-stats.json'),
-  proxyLog: path.join(HOME, '.tokenharbor', 'proxy.log'),
+  restartLog: path.join(HOME, '.local', 'share', 'opencode', 'restart-kf.log'),
+  proxyPid: path.join(HOME, '.keyflow', 'proxy.pid'),
+  proxyState: path.join(HOME, '.keyflow', 'proxy.json'),
+  proxyStats: path.join(HOME, '.keyflow', 'proxy-stats.json'),
+  proxyLog: path.join(HOME, '.keyflow', 'proxy.log'),
   ocProxyBak: path.join(HOME, '.config', 'opencode', 'opencode.json.proxy.bak'),
 };
 
+// The v1 tool stored everything in ~/.tokenharbor. On the first run of the
+// rebranded `kf` we copy that data into ~/.keyflow and never look back; the old
+// directory is left in place untouched, as a backup.
+const LEGACY_DIR = path.join(HOME, '.tokenharbor');
+const DATA_DIR = path.join(HOME, '.keyflow');
+const MIGRATION_MARK = path.join(DATA_DIR, '.migrated-from-tokenharbor');
+
+/**
+ * One-time migration from ~/.tokenharbor to ~/.keyflow. Copies every data file
+ * (keys.json, config.json, env.sh, proxy.log, backups, …) but skips the `bin`
+ * and `tmp` working directories, renames the shipped TH-KEY.md to KEYFLOW.md,
+ * and writes a marker so it never runs twice. Never overwrites a file the new
+ * directory already holds. Returns true when a migration actually happened.
+ */
+function migrateLegacyData() {
+  try {
+    if (!fs.existsSync(LEGACY_DIR) || fs.existsSync(MIGRATION_MARK)) return false;
+    fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+    for (const entry of fs.readdirSync(LEGACY_DIR, { withFileTypes: true })) {
+      if (entry.name === 'bin' || entry.name === 'tmp') continue;
+      const src = path.join(LEGACY_DIR, entry.name);
+      const dst = path.join(DATA_DIR, entry.name);
+      if (fs.existsSync(dst)) continue; // never clobber what ~/.keyflow already has
+      try {
+        if (entry.isDirectory()) fs.cpSync(src, dst, { recursive: true });
+        else {
+          fs.copyFileSync(src, dst);
+          try { fs.chmodSync(dst, fs.statSync(src).mode & 0o777); } catch { /* best effort */ }
+        }
+      } catch { /* skip an entry we cannot copy */ }
+    }
+    const oldDoc = path.join(DATA_DIR, 'TH-KEY.md');
+    const newDoc = path.join(DATA_DIR, 'KEYFLOW.md');
+    if (fs.existsSync(oldDoc)) {
+      try {
+        if (fs.existsSync(newDoc)) fs.rmSync(oldDoc, { force: true });
+        else fs.renameSync(oldDoc, newDoc);
+      } catch { /* leave it as-is */ }
+    }
+    try { fs.writeFileSync(MIGRATION_MARK, `${new Date().toISOString()} migrated from ${LEGACY_DIR}\n`); } catch { /* marker is best effort */ }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 // ------------------------------------------------------------------- proxy
-// A local OpenAI-compatible proxy: `t proxy start|stop|status|watch`. It listens
+// A local OpenAI-compatible proxy: `kf proxy start|stop|status|watch`. It listens
 // on 127.0.0.1:8080, forwards to the gateway with the active key, streams the
 // response straight through (SSE included), and on a 429 marks that key spent
 // and immediately retries the identical buffered request with the next healthy
 // key. A stuck gateway returns 504; an all-spent wallet returns a clean
 // quota_exceeded JSON error; a dropped socket never crashes the engine.
-const PROXY_HOST = process.env.TH_PROXY_HOST || '127.0.0.1';
-const PROXY_PORT = Number(process.env.TH_PROXY_PORT) || 8080;
+const PROXY_HOST = process.env.KF_PROXY_HOST || '127.0.0.1';
+const PROXY_PORT = Number(process.env.KF_PROXY_PORT) || 8080;
 const PROXY_KEY = 'proxy'; // the placeholder opencode sends; the real key is injected here
 const PROXY_URL = `http://${PROXY_HOST}:${PROXY_PORT}`;
 const PROXY_BASE = `${PROXY_URL}/v1`;
 // How long the engine waits for the gateway to answer before giving up (504).
-const PROXY_TIMEOUT_MS = Math.max(100, Number(process.env.TH_PROXY_TIMEOUT_MS) || 60_000);
+const PROXY_TIMEOUT_MS = Math.max(100, Number(process.env.KF_PROXY_TIMEOUT_MS) || 60_000);
 // Written to opencode.json.proxy.bak when *we* created opencode.json, so `stop`
 // knows to remove the file it invented instead of restoring a stranger's config.
 const PROXY_BAK_CREATED = '__th_proxy_created_config__';
@@ -152,7 +198,7 @@ const OUT_TTY = process.stdout.isTTY === true || tty.isatty(1);
 const TTY = OUT_TTY;
 const COLOR = TTY && !process.env.NO_COLOR && process.env.TERM !== 'dumb';
 const RICH = COLOR && /256|truecolor|24bit/i.test(`${process.env.TERM || ''} ${process.env.COLORTERM || ''}`);
-const UNI = !process.env.TH_ASCII;
+const UNI = !process.env.KF_ASCII;
 const COLS = Number(process.env.COLUMNS) || (OUT_TTY && process.stdout.columns) || 80;
 // A box must never outgrow the terminal. Leave ~4 columns of margin (Termux can
 // report a width off by one) and cap the box at 76 columns. Below 40 columns we
@@ -162,10 +208,10 @@ const IN = Math.max(12, Math.min(76, COLS - 4)); // box width, borders included
 const W = IN + 2;                                 // total line width incl. the 2-space margin
 
 // Diagnostics for tty problems. Off by default so normal output stays clean;
-// run `TH_DEBUG=1 t` to see exactly what the process thinks it is attached to.
-if (process.env.TH_DEBUG) {
+// run `KF_DEBUG=1 kf` to see exactly what the process thinks it is attached to.
+if (process.env.KF_DEBUG) {
   process.stderr.write(
-    `th-key: stdin.isTTY=${process.stdin.isTTY} stdout.isTTY=${process.stdout.isTTY}` +
+    `keyflow: stdin.isTTY=${process.stdin.isTTY} stdout.isTTY=${process.stdout.isTTY}` +
       ` tty.isatty(0)=${tty.isatty(0)} tty.isatty(1)=${tty.isatty(1)}` +
       ` IN_TTY=${IN_TTY} OUT_TTY=${OUT_TTY} TERM=${process.env.TERM || ''}\n`
   );
@@ -261,7 +307,7 @@ function padLeft(s, n) {
 
 /** Left margin + title on the left, quiet context on the right, then a rule. */
 function head(title, right = '') {
-  const left = bold('Token Harbor') + dim(' · ') + String(title);
+  const left = bold('KeyFlow') + dim(' · ') + String(title);
   const gap = IN - len(left) - len(right) - 2;
   console.log('');
   if (gap > 0) console.log('  ' + left + ' '.repeat(gap) + dim(right));
@@ -383,14 +429,14 @@ function proxyCols() {
 }
 
 /**
- * A centred `Token Harbor · <title>` heading with a divider exactly as long as
+ * A centred `KeyFlow · <title>` heading with a divider exactly as long as
  * the title text, centred directly under it. No full-width rule.
  */
 function centeredTitle(title) {
-  const text = `Token Harbor · ${title}`;
+  const text = `KeyFlow · ${title}`;
   const padL = Math.max(0, Math.floor((proxyCols() - len(text)) / 2));
   const lead = ' '.repeat(padL);
-  const styled = bold('Token Harbor') + dim(' · ') + title;
+  const styled = bold('KeyFlow') + dim(' · ') + title;
   console.log('');
   console.log(lead + styled);
   console.log(lead + dim((UNI ? '─' : '-').repeat(len(text))));
@@ -549,10 +595,10 @@ function wrapText(text, width) {
  */
 function doneScreen({ title, summary, ok = true, body = [], next = '', hints = [] }) {
   if (OUT_TTY) {
-    panel(`Token Harbor · ${title}`);
+    panel(`KeyFlow · ${title}`);
   } else {
     console.log('');
-    console.log(`  Token Harbor · ${title}`);
+    console.log(`  KeyFlow · ${title}`);
   }
   console.log('');
   console.log(`    ${ok ? green(G.ok) : red(G.no)} ${summary}`);
@@ -748,7 +794,7 @@ function writeAtomic(file, transform, dryRun) {
   if (after === before) return false;
   if (dryRun) return true;
   const st = fs.statSync(file);
-  const tmp = path.join(path.dirname(file), `.${path.basename(file)}.th-key.${process.pid}`);
+  const tmp = path.join(path.dirname(file), `.${path.basename(file)}.keyflow.${process.pid}`);
   fs.writeFileSync(tmp, after, { encoding: 'latin1', mode: st.mode });
   fs.chmodSync(tmp, st.mode);
   fs.renameSync(tmp, file);
@@ -1071,7 +1117,7 @@ function printSteps(steps) {
 // ------------------------------------------------------------------- commands
 
 async function cmdCheck(key) {
-  if (!/^thk_[a-z]+_[A-Za-z0-9_-]{20,}$/.test(key)) throw new UserError('that does not look like a Token Harbor key (thk_live_…)');
+  if (!/^thk_[a-z]+_[A-Za-z0-9_-]{20,}$/.test(key)) throw new UserError('that does not look like a KeyFlow key (thk_live_…)');
   head('test key', mask(key));
   console.log('');
   const pre = await preflight(key);
@@ -1093,7 +1139,7 @@ async function cmdStatus(flags = {}) {
   head('status', `#${fp(key)}`);
   // The proxy is the head of the chain now — show its state first.
   const statusPid = proxyRunning();
-  field('proxy', statusPid ? `${green(G.dot)} running · ${PROXY_HOST}:${proxyListenPort()}` : `${dim(G.ring)} stopped — start it with t proxy start`);
+  field('proxy', statusPid ? `${green(G.dot)} running · ${PROXY_HOST}:${proxyListenPort()}` : `${dim(G.ring)} stopped — start it with kf proxy start`);
   field('key', mask(key));
   field('gateway', dim(GATEWAY.replace(/^https?:\/\//, '')));
 
@@ -1101,7 +1147,7 @@ async function cmdStatus(flags = {}) {
   if (!v.ok) {
     console.log('');
     fail(`rejected by the gateway (${v.code || v.status})`);
-    next('replace it with t set', 't set <KEY>');
+    next('replace it with kf set', 'kf set <KEY>');
     return;
   }
   const free = v.ids.filter((id) => id.endsWith(':free'));
@@ -1127,7 +1173,7 @@ async function cmdStatus(flags = {}) {
   group('free routes');
   if (!free.length) console.log(`  ${dim('none — this key needs a balance')}`);
   for (const id of free.slice(0, 6)) console.log(`  ${dim(G.idle)} ${id}`);
-  if (free.length > 6) console.log(`  ${dim(`· ${free.length - 6} more — t models`)}`);
+  if (free.length > 6) console.log(`  ${dim(`· ${free.length - 6} more — kf models`)}`);
 
   console.log('');
   ok('key works end to end');
@@ -1207,7 +1253,7 @@ function cmdAudit(json) {
   console.log('');
   if (stale) {
     fail(`${stale} stale location(s) remain`);
-    next('open Doctor (menu 3) and clean up', 't purge --yes');
+    next('open Doctor (menu 3) and clean up', 'kf purge --yes');
   } else ok('nothing stale on disk');
 }
 
@@ -1434,7 +1480,7 @@ async function confirm() {
 }
 
 async function cmdSet(args, key, flags) {
-  if (!/^thk_[a-z]+_[A-Za-z0-9_-]{20,}$/.test(key)) throw new UserError('that does not look like a Token Harbor key (thk_live_…)');
+  if (!/^thk_[a-z]+_[A-Za-z0-9_-]{20,}$/.test(key)) throw new UserError('that does not look like a KeyFlow key (thk_live_…)');
   const old = currentKey();
   if (old === key) {
     info('this key is already installed — nothing to swap');
@@ -1526,8 +1572,8 @@ function applyKeyWrites(plan) {
   for (const { file, after } of plan) {
     try {
       const st = fs.statSync(file);
-      const mode = file.startsWith(path.join(HOME, '.tokenharbor')) ? 0o600 : st.mode;
-      const tmp = path.join(path.dirname(file), `.${path.basename(file)}.th-key.${process.pid}`);
+      const mode = file.startsWith(path.join(HOME, '.keyflow')) ? 0o600 : st.mode;
+      const tmp = path.join(path.dirname(file), `.${path.basename(file)}.keyflow.${process.pid}`);
       fs.writeFileSync(tmp, after, { encoding: 'latin1', mode });
       fs.chmodSync(tmp, mode);
       fs.renameSync(tmp, file);
@@ -1570,7 +1616,7 @@ async function installKeyFiles(key, flags, old = currentKey()) {
   const touched = applyKeyWrites(plan);
   ok(`wrote ${touched} file(s)`);
   if (!TTY) return { changed: touched > 0, old, touched };
-  console.log(`  ${dim('run `source ~/.tokenharbor/env.sh` in open shells')}`);
+  console.log(`  ${dim('run `source ~/.keyflow/env.sh` in open shells')}`);
 
   // optional: let the official CLI re-propagate to every detected agent
   if (flags.connect) {
@@ -1667,7 +1713,7 @@ async function quiesceTools(flags, opts = {}) {
       stepLine(`${yellow('!')} running inside opencode — its database cannot be scrubbed from here`);
     } else {
       warn('this is running inside opencode — its database cannot be scrubbed from here');
-      next('open Doctor (menu 3) from a plain terminal and clean up', 't purge --yes');
+      next('open Doctor (menu 3) from a plain terminal and clean up', 'kf purge --yes');
     }
     return out;
   }
@@ -1779,7 +1825,7 @@ function processTree(root) {
  * it — but only on an explicit yes, only after all the work is finished, and
  * never in a non-interactive shell. The actual close is handed to a detached
  * process that waits two seconds, so the confirmation line is already on screen
- * and `t` has exited cleanly before anything dies.
+ * and `kf` has exited cleanly before anything dies.
  */
 async function offerSessionClose() {
   const agent = sessionAgent();
@@ -1865,9 +1911,9 @@ function restartOpencodeDaemon() {
  */
 async function applyOpencodeRestart(what = 'new key', opts = {}) {
   const quiet = !!opts.quiet; // caller prints the result as a step line
-  if (process.env.TH_NO_OPENCODE_RESTART === '1') return 'disabled';
+  if (process.env.KF_NO_OPENCODE_RESTART === '1') return 'disabled';
   // Harnesses are isolated: never touch a real daemon unless a test opts in.
-  if (process.env.TH_TEST === '1' && process.env.TH_OPENCODE_RESTART !== '1') return 'disabled';
+  if (process.env.KF_TEST === '1' && process.env.KF_OPENCODE_RESTART !== '1') return 'disabled';
   if (!onPath('opencode')) return 'absent';
   if (!opencodeIsRunning()) return 'idle';
 
@@ -1911,7 +1957,7 @@ async function requireWorkingKey(flags, action) {
   }
   throw new UserError(
     `the current key ${mask(cur)} is rejected, so ${action} would leave you with no working key.\n` +
-      '  install a working key first (t replace), or pass --force'
+      '  install a working key first (kf replace), or pass --force'
   );
 }
 
@@ -2050,7 +2096,7 @@ async function cmdPurge(args, flags) {
     const left = countStale(buildInventory(), cur);
     if (left) {
       warn(`${left} stale location(s) survived`);
-      next('run the clean up again from Doctor (menu 3)', 't purge --force');
+      next('run the clean up again from Doctor (menu 3)', 'kf purge --force');
     } else {
       ok('no stale key left anywhere on disk');
     }
@@ -2145,7 +2191,7 @@ function cmdVerify() {
   for (const s of stale) console.log(`  ${red(G.dot)} ${pad(s.where.replace(HOME, '~'), 38)} ${mask(s.k)}`);
   console.log('');
   fail(`${stale.length} stale location(s) remain`);
-  next('open t and pick 5 (Clean up)', 't purge --yes');
+  next('open kf and pick 5 (Clean up)', 'kf purge --yes');
   return 1;
 }
 
@@ -2187,7 +2233,7 @@ function agentConfigCheck(id, cur) {
     }
     return { ok: true, note: 'configured' };
   }
-  return { ok: false, soft: !sawTokenHarbor, note: 'not configured for Token Harbor' };
+  return { ok: false, soft: !sawTokenHarbor, note: 'not configured for KeyFlow' };
 }
 
 /**
@@ -2196,7 +2242,7 @@ function agentConfigCheck(id, cur) {
  */
 async function cmdDoctor() {
   const cur = currentKey();
-  panel('Token Harbor · doctor');
+  panel('KeyFlow · doctor');
 
   const steps = [];
   const fixes = [];
@@ -2208,9 +2254,9 @@ async function cmdDoctor() {
   steps.push(
     pid
       ? { ok: true, label: 'proxy engine', detail: `running on ${PROXY_HOST}:${pPort} · ${stats.totalRequests} req, ${stats.totalRotations} rotated` }
-      : { ok: false, label: 'proxy engine', detail: 'stopped — start it with t proxy start' }
+      : { ok: false, label: 'proxy engine', detail: 'stopped — start it with kf proxy start' }
   );
-  if (!pid) fixes.push(['start the auto-rotator', 't proxy start']);
+  if (!pid) fixes.push(['start the auto-rotator', 'kf proxy start']);
 
   // 2) is the client pointed at the engine?
   const hasOc = fs.existsSync(P.opencode);
@@ -2230,7 +2276,7 @@ async function cmdDoctor() {
   // 3) the key the engine is on right now
   if (!cur) {
     steps.push({ ok: false, label: 'active key', detail: 'none installed' });
-    fixes.push(['add a key', 't setup']);
+    fixes.push(['add a key', 'kf setup']);
   } else {
     const v = await verifyKey(cur);
     steps.push(
@@ -2238,7 +2284,7 @@ async function cmdDoctor() {
         ? { ok: true, label: 'active key', detail: `valid (${shortMask(cur)})` }
         : { ok: false, label: 'active key', detail: `rejected (${v.code || v.status})` }
     );
-    if (!v.ok) fixes.push(['replace the active key', 't set <KEY>']);
+    if (!v.ok) fixes.push(['replace the active key', 'kf set <KEY>']);
   }
 
   // 4) enough keys to keep rotating through
@@ -2275,7 +2321,7 @@ async function cmdDoctor() {
   const lines = [];
   const push = (s) => { if (!seen.has(s)) { seen.add(s); lines.push(s); } };
   for (const f of fixes) push(f[0]);
-  push("run t → 2 (My Keys) and press 'f' to forget dead keys.");
+  push("run kf → 2 (My Keys) and press 'f' to forget dead keys.");
   push('if agents are not responding, run item 5 (Setup & Link).');
   for (const l of lines.slice(0, 5)) console.log(`  ${dim(G.to)} ${l}`);
 
@@ -2397,7 +2443,7 @@ function loadRegistry() {
   // the official CLI ships the authoritative id + label list
   try {
     const mod = require('node:module');
-    const agentsPath = path.join(HOME, '.tokenharbor', 'cli', 'src', 'agents.mjs');
+    const agentsPath = path.join(HOME, '.keyflow', 'cli', 'src', 'agents.mjs');
     if (!fs.existsSync(agentsPath)) return null;
     const { pathToFileURL } = require('node:url');
     return { url: pathToFileURL(agentsPath).href };
@@ -2440,7 +2486,7 @@ async function agentList() {
 }
 
 // How to launch each tool, and what to do once inside. One source of truth for
-// the completion screen and `t agents` — no per-agent hints anywhere else.
+// the completion screen and `kf agents` — no per-agent hints anywhere else.
 const AGENT_HINTS = {
   'claude-code': { name: 'claude', cmd: 'claude', note: '/model to switch' },
   codex: { name: 'codex', cmd: 'codex', note: 'uses $TOKENHARBOR_API_KEY' },
@@ -2470,7 +2516,7 @@ const AGENT_HINTS = {
 };
 
 /**
- * Agents the official connector does not know yet. th-key writes their config
+ * Agents the official connector does not know yet. keyflow writes their config
  * itself. CodeBuddy merges `settings.json.env` into process.env at startup and
  * then reads the usual OpenAI/Anthropic variables, so one env block is enough.
  */
@@ -2574,7 +2620,7 @@ function agentShortName(a) {
 function agentAction(r) {
   const a = r.a;
   if (!a.detected) return 'not installed';
-  if (!a.linked) return `run: t connect ${a.id}`;
+  if (!a.linked) return `run: kf connect ${a.id}`;
   if (GUI_ONLY.has(a.id)) return 'GUI — configure manually';
   const h = AGENT_HINTS[a.id];
   if (h && h.cmd) return `${G.arrow} ${h.cmd}`;
@@ -2598,17 +2644,17 @@ function linkedDoneScreen(entries, title) {
   doneScreen({
     title,
     summary: `${names.length} agent${names.length === 1 ? '' : 's'} configured`,
-    body: rows.length ? ['', ...rows] : ['', dim('none yet — t connect <tool>')],
+    body: rows.length ? ['', ...rows] : ['', dim('none yet — kf connect <tool>')],
     next: 'open a NEW terminal — every tool is ready to use',
     hints: [
-      ['t agents', 'see how to launch each one'],
-      ['t help', 'every command, one page'],
+      ['kf agents', 'see how to launch each one'],
+      ['kf help', 'every command, one page'],
     ],
   });
 }
 
 /**
- * `t agents`: only what is actually on this machine. Nothing is listed because
+ * `kf agents`: only what is actually on this machine. Nothing is listed because
  * the official registry knows its name — an agent is installed only when its
  * config directory (or its binary) was found.
  */
@@ -2638,16 +2684,16 @@ async function cmdAgents(flags = {}) {
     return 0;
   }
 
-  if (OUT_TTY) panel('Token Harbor · agents');
+  if (OUT_TTY) panel('KeyFlow · agents');
   else {
     console.log('');
-    console.log('  Token Harbor · agents');
+    console.log('  KeyFlow · agents');
   }
   console.log('');
 
   if (!rows.length) {
     console.log(`  ${dim('no agents detected on this machine')}`);
-    console.log(`  ${dim('install one, then run `t connect`')}`);
+    console.log(`  ${dim('install one, then run `kf connect`')}`);
     console.log('');
     return 0;
   }
@@ -2679,13 +2725,13 @@ async function cmdAgents(flags = {}) {
   }
 
   console.log('');
-  console.log(`   ${dim(pad('env', 6))} ${dim('source ~/.tokenharbor/env.sh')}`);
-  console.log(`   ${dim(pad('help', 6))} ${dim('t help --all')}`);
+  console.log(`   ${dim(pad('env', 6))} ${dim('source ~/.keyflow/env.sh')}`);
+  console.log(`   ${dim(pad('help', 6))} ${dim('kf help --all')}`);
   console.log('');
   return problems ? 1 : 0;
 }
 
-/** `t test-glyphs`: does this terminal draw every glyph the tool relies on? */
+/** `kf test-glyphs`: does this terminal draw every glyph the tool relies on? */
 function cmdTestGlyphs() {
   head('terminal glyphs', 'one per line — a blank or a box means trouble');
   console.log('');
@@ -2709,12 +2755,12 @@ function cmdTestGlyphs() {
   }
   console.log('');
   console.log(`  ${dim('a tofu box, a blank column or a misaligned glyph means the font')}`);
-  console.log(`  ${dim('is missing it — run with TH_ASCII=1 for the + | - > fallback')}`);
+  console.log(`  ${dim('is missing it — run with KF_ASCII=1 for the + | - > fallback')}`);
   return 0;
 }
 
 function tokenharborCli() {
-  const p = path.join(HOME, '.tokenharbor', 'bin', 'tokenharbor');
+  const p = path.join(HOME, '.keyflow', 'bin', 'tokenharbor');
   return fs.existsSync(p) ? p : null;
 }
 
@@ -2732,7 +2778,7 @@ function scrubBackups() {
 
 async function cmdConnect(ids, flags) {
   const cur = currentKey();
-  if (!cur) throw new UserError('no key installed — run: t setup');
+  if (!cur) throw new UserError('no key installed — run: kf setup');
   head('link tools', mask(cur));
   await requireWorkingKey(flags, 'linking tools');
 
@@ -2745,7 +2791,7 @@ async function cmdConnect(ids, flags) {
   } else {
     targets = list.filter((a) => a.detected).map((a) => a.id);
   }
-  if (!targets.length) throw new UserError('no AI tools found — install one, or name it: t connect codex');
+  if (!targets.length) throw new UserError('no AI tools found — install one, or name it: kf connect codex');
 
   console.log(`  ${dim(`linking ${targets.length} tool(s)…`)}`);
 
@@ -2805,7 +2851,7 @@ async function cmdSetup(keyArg, flags = {}) {
   let key = keyArg || (flags.fresh ? null : installed);
 
   if (!key) {
-    key = await askKey('Paste your Token Harbor key');
+    key = await askKey('Paste your KeyFlow key');
     if (!key) {
       info('cancelled — nothing was changed');
       return;
@@ -2856,7 +2902,7 @@ async function cmdModels(flags) {
   group(`paid · ${paid.length}`);
   const shown = flags.all ? paid : paid.slice(0, 20);
   for (const id of shown) console.log(`  ${dim(G.idle)} ${id}`);
-  if (paid.length > shown.length) console.log(`  ${dim(`${paid.length - shown.length} more — t models --all`)}`);
+  if (paid.length > shown.length) console.log(`  ${dim(`${paid.length - shown.length} more — kf models --all`)}`);
 }
 
 let BIN_ID_MAP = null;
@@ -3086,7 +3132,7 @@ function quotaStatusPaint(q) {
 }
 
 function renderKeys(entries, quotas, letters, cur) {
-  panel('Token Harbor · my keys');
+  panel('KeyFlow · my keys');
   console.log('');
   const tight = W < 75;
   const nameW = tight ? 8 : 20;
@@ -3121,7 +3167,7 @@ function renderKeys(entries, quotas, letters, cur) {
 
 function printKeysPlain(entries, quotas, cur) {
   console.log('');
-  console.log('  Token Harbor · my keys');
+  console.log('  KeyFlow · my keys');
   console.log('');
   for (const e of entries) {
     const q = quotas.get(e.key) || {};
@@ -3276,10 +3322,10 @@ async function switchFlow(entry, quotas = new Map()) {
     title: 'manual switch complete',
     summary: `${shortMask(entry.key)} is now the active key${pre.exhausted ? ' · exhausted' : left === null ? '' : ` · ${left}% left`}`,
     body: ['', `${dim('previous key')} ${shortMask(old)} ${dim('· kept in the pool')}`],
-    next: 'fallback path — the proxy rotates on its own; run t proxy status',
+    next: 'fallback path — the proxy rotates on its own; run kf proxy status',
     hints: [
-      ['t proxy status', 'check engine health'],
-      ['t keys', 'the pool: add, remove, quotas'],
+      ['kf proxy status', 'check engine health'],
+      ['kf keys', 'the pool: add, remove, quotas'],
     ],
   });
   if (INTERACTIVE_MENU && OUT_TTY) await pause();
@@ -3301,7 +3347,7 @@ async function addFlow() {
       return null;
     }
     if (!/^thk_[a-z]+_[A-Za-z0-9_-]{20,}$/.test(key)) {
-      await hold('warn', 'that does not look like a Token Harbor key (thk_live_…)');
+      await hold('warn', 'that does not look like a KeyFlow key (thk_live_…)');
       continue;
     }
     if (readWallet().some((e) => e.key === key)) {
@@ -3376,10 +3422,10 @@ async function addFlow() {
       title: 'added to the wallet',
       summary: `${shortMask(key)} added to the pool`,
       body: nick && nick.trim() ? ['', `${dim('nickname')} ${nick.trim()}`] : [],
-      next: 'start the engine and it rotates automatically: t proxy start',
+      next: 'start the engine and it rotates automatically: kf proxy start',
       hints: [
-        ['t proxy start', 'let the engine use every key'],
-        ['t add', 'add another key'],
+        ['kf proxy start', 'let the engine use every key'],
+        ['kf add', 'add another key'],
       ],
     });
     if (INTERACTIVE_MENU && OUT_TTY) await pause();
@@ -3583,7 +3629,7 @@ function getBackupDir() {
 
 function backupFilename(d = new Date()) {
   const p = (n) => String(n).padStart(2, '0');
-  return `tokenharbor-backup-${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}.json`;
+  return `keyflow-backup-${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}.json`;
 }
 
 function backupPayload() {
@@ -3759,7 +3805,7 @@ async function mergeBackup(source) {
       current = j;
     } catch {
       fail('wallet is corrupted, aborting import');
-      console.log(`    ${dim('open t keys to inspect the wallet')}`);
+      console.log(`    ${dim('open kf keys to inspect the wallet')}`);
       if (OUT_TTY) await holdPrompt();
       return 0;
     }
@@ -3898,7 +3944,7 @@ function findBackupCandidates() {
 /** Pick a backup to import (Android picker → broad search → manual path). */
 async function importWallet(sourceArg) {
   if (!sourceArg && !OUT_TTY) {
-    fail('usage: t import <path>');
+    fail('usage: kf import <path>');
     return 1;
   }
   const wizard = await ensureTermuxApi();
@@ -3911,7 +3957,7 @@ async function importWallet(sourceArg) {
     process.stdout.write(`  ${dim('open file picker to select your backup?')} ${dim('[Y/n]')} ${accent(G.arrow)} `);
     const a = await readLine('');
     if (a === null || a.trim() === '' || /^y/i.test(a.trim())) {
-      const tmpPath = path.join(HOME, 'tokenharbor-import.json');
+      const tmpPath = path.join(HOME, 'keyflow-import.json');
       try { fs.unlinkSync(tmpPath); } catch { /* none */ }
       await runAndWait('termux-storage-get', [tmpPath]);
       await nap(200);
@@ -3969,7 +4015,7 @@ async function importWallet(sourceArg) {
 /** Menu 7: export or import the wallet. */
 async function backupScreen() {
   for (;;) {
-    panel('Token Harbor · backup & restore');
+    panel('KeyFlow · backup & restore');
     console.log('');
     if (NARROW || W < 70) {
       console.log(`  ${accent('1')}  export`);
@@ -3995,7 +4041,7 @@ async function backupScreen() {
 // --------------------------------------------------------------------- menu
 
 // ------------------------------------------------------------- update check
-const UPDATE_CACHE = path.join(HOME, '.tokenharbor', '.update-check');
+const UPDATE_CACHE = path.join(HOME, '.keyflow', '.update-check');
 const UPDATE_TTL_MS = 24 * 60 * 60 * 1000;
 let MENU_UPDATE = ''; // latest version, set only when it is newer than VERSION
 
@@ -4037,18 +4083,18 @@ function noteLatest(latest) {
  * all; a stale one is refreshed in the background and never surfaces an error.
  */
 function startUpdateCheck() {
-  if (process.env.TH_NO_UPDATE_CHECK === '1') return null;
+  if (process.env.KF_NO_UPDATE_CHECK === '1') return null;
   const cached = readUpdateCache();
   if (cached && Date.now() - cached.checked_at < UPDATE_TTL_MS) {
     noteLatest(cached.latest);
     return null;
   }
-  const api = process.env.TOKENHARBOR_UPDATE_API || 'https://api.github.com/repos/7sn-17/tokenharbor-key/releases/latest';
+  const api = process.env.TOKENHARBOR_UPDATE_API || 'https://api.github.com/repos/7sn-17/keyflow/releases/latest';
   return (async () => {
     try {
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), 1500);
-      const res = await fetch(api, { headers: { 'user-agent': 'tokenharbor-th-key' }, signal: ctrl.signal });
+      const res = await fetch(api, { headers: { 'user-agent': 'keyflow' }, signal: ctrl.signal });
       clearTimeout(timer);
       if (!res.ok) return;
       const j = await res.json();
@@ -4060,10 +4106,10 @@ function startUpdateCheck() {
   })();
 }
 
-/** `t update`: run the official installer, then tell the user to restart. */
+/** `kf update`: run the official installer, then tell the user to restart. */
 async function cmdUpdate() {
   const url = process.env.TOKENHARBOR_INSTALL_URL
-    || 'https://raw.githubusercontent.com/7sn-17/tokenharbor-key/main/install.sh';
+    || 'https://raw.githubusercontent.com/7sn-17/keyflow/main/install.sh';
   console.log('');
   info('updating — running the installer');
   console.log('');
@@ -4092,7 +4138,7 @@ const MENU = [
 let MENU_NOTICE = '';
 // True once the interactive menu has taken over. Completions reached from the
 // menu pause for Enter so they can be read; the same commands run as a shell
-// subcommand (t add, t switch) do not.
+// subcommand (kf add, kf switch) do not.
 let INTERACTIVE_MENU = false;
 
 /**
@@ -4144,7 +4190,7 @@ async function renderMenu() {
   const { healthy, exhausted } = walletHealth(wallet);
   const cur = await currentOrProxyKey();
 
-  panel('Token Harbor · Auto-Rotator');
+  panel('KeyFlow · Auto-Rotator');
   const reqs = `${dim('Requests:')} ${stats.totalRequests} ${dim('·')} ${dim('Rotations:')} ${stats.totalRotations}`;
   if (pid) {
     dashRow(green(G.dot), 'Proxy', `${bold('Running')} ${dim(`(${PROXY_HOST}:${port})`)}   ${reqs}`);
@@ -4157,7 +4203,7 @@ async function renderMenu() {
     `${green(`${healthy} healthy`)} ${dim('·')} ${red(`${exhausted} exhausted`)}    ${dim('Active:')} ${cur ? cyan(shortMask(cur)) : red('none')}`
   );
   // First-run nudge: the rotation only exists while the engine is up.
-  if (!pid) console.log(`  ${dim(`${G.to} Tip: run`)} ${bold('t proxy start')} ${dim('to auto-rotate keys.')}`);
+  if (!pid) console.log(`  ${dim(`${G.to} Tip: run`)} ${bold('kf proxy start')} ${dim('to auto-rotate keys.')}`);
   if (MENU_NOTICE) console.log(`  ${green(G.ok)} ${dim(MENU_NOTICE)}`);
 
   rule();
@@ -4169,7 +4215,7 @@ async function renderMenu() {
   if (MENU_UPDATE) {
     console.log('');
     console.log(`  ${dim('!')} ${dim(`update available: v${VERSION} ${G.to} v${MENU_UPDATE}`)}`);
-    console.log(`    ${dim('run: t update')}`);
+    console.log(`    ${dim('run: kf update')}`);
   }
 }
 
@@ -4224,7 +4270,7 @@ async function askKey(title) {
     const key = line.trim();
     if (!key) return null;
     if (!/^thk_[a-z]+_[A-Za-z0-9_-]{20,}$/.test(key)) {
-      warn('that is not a Token Harbor key (they start with thk_live_) — try again');
+      warn('that is not a KeyFlow key (they start with thk_live_) — try again');
       continue;
     }
     return key;
@@ -4285,7 +4331,7 @@ async function setupAndLink() {
   const cur = currentKey();
   if (!cur) return cmdSetup(undefined, {});
   // Point every detected agent at the engine — even with it down, so starting
-  // it later simply works. Same work as `t proxy start`, so the two agree.
+  // it later simply works. Same work as `kf proxy start`, so the two agree.
   centeredTitle('setup & link');
   stepHead(1, 'agents');
   const agents = await configureAgentsForProxy();
@@ -4294,7 +4340,7 @@ async function setupAndLink() {
   stepHead(2, 'ready');
   stepEnd(proxyRunning()
     ? `${green(G.ok)} every agent points at the running engine`
-    : `${green(G.ok)} every agent points at the proxy — start it with t proxy start`);
+    : `${green(G.ok)} every agent points at the proxy — start it with kf proxy start`);
   return 0;
 }
 
@@ -4324,9 +4370,9 @@ async function menu() {
     // null means the stream really ended (Ctrl-D) — the one non-keypress exit.
     if (line === null) return;
 
-    // One parse for everything: numbers, letters, names, and `t name args`.
+    // One parse for everything: numbers, letters, names, and `kf name args`.
     const parts = line.trim().split(/\s+/).filter(Boolean);
-    if (parts[0] === 't' || parts[0] === 'th-key') parts.shift();
+    if (parts[0] === 'kf' || parts[0] === 'keyflow') parts.shift();
     if (!parts.length) continue; // empty Enter redraws the menu
 
     const word = parts[0];
@@ -4341,7 +4387,7 @@ async function menu() {
         helpShort();
       } else {
         // The dispatcher is the only list of commands this tool has. Whatever
-        // `t <cmd>` accepts from the shell is accepted here, so a subcommand
+        // `kf <cmd>` accepts from the shell is accepted here, so a subcommand
         // added tomorrow works in the menu with no change to this file.
         const parsed = parseArgs(rest);
         const r = await dispatch(word, parsed.rest, parsed.flags);
@@ -4404,7 +4450,7 @@ function saveProxyStats(stats) {
   } catch { /* best effort */ }
 }
 
-/** One line in ~/.tokenharbor/proxy.log, timestamp first. */
+/** One line in ~/.keyflow/proxy.log, timestamp first. */
 function proxyLog(line) {
   try { fs.appendFileSync(P.proxyLog, `[${new Date().toISOString()}] ${line}\n`); } catch { /* best effort */ }
 }
@@ -4572,8 +4618,8 @@ function sendProxy(res, status, body) {
 }
 
 // The exact shape OpenCode understands: a clean, self-explanatory JSON error.
-const PROXY_429_BODY = { error: { message: 'All Token Harbor keys are exhausted.', type: 'quota_exceeded' } };
-const PROXY_504_BODY = { error: { message: 'The Token Harbor gateway timed out.', type: 'timeout_error' } };
+const PROXY_429_BODY = { error: { message: 'All KeyFlow keys are exhausted.', type: 'quota_exceeded' } };
+const PROXY_504_BODY = { error: { message: 'The KeyFlow gateway timed out.', type: 'timeout_error' } };
 const PROXY_502_BODY = { error: { message: 'The gateway could not be reached.', type: 'proxy_error', code: 'upstream_unreachable' } };
 
 /**
@@ -4581,7 +4627,7 @@ const PROXY_502_BODY = { error: { message: 'The gateway could not be reached.', 
  * key; the first attempt still streams the request straight through, and every
  * response is piped — so opencode sees SSE chunks the moment they arrive.
  * `stats` is the server's lifetime counter object (requests + rotations); each
- * attempt is written to ~/.tokenharbor/proxy.log in the wallet's short form.
+ * attempt is written to ~/.keyflow/proxy.log in the wallet's short form.
  *
  * Hardened for daily use: a gateway that never answers trips a timeout and the
  * client gets a 504; a socket that dies mid-stream is caught and shut down
@@ -4710,7 +4756,7 @@ function proxyRequest(req, res, stats) {
   attempt(0);
 }
 
-/** The server process itself (`t proxy __serve`) — never returns until stopped. */
+/** The server process itself (`kf proxy __serve`) — never returns until stopped. */
 function runProxyServer() {
   const stats = readProxyStats();
   const server = http.createServer((req, res) => {
@@ -5061,7 +5107,7 @@ function restartStepLine(status) {
 }
 
 async function cmdProxyStart() {
-  if (!currentKey() && !readWallet().length) throw new UserError('no key installed — run `t setup` first');
+  if (!currentKey() && !readWallet().length) throw new UserError('no key installed — run `kf setup` first');
   centeredTitle('proxy start');
 
   // [1] engine — bring the listener up
@@ -5091,8 +5137,8 @@ async function cmdProxyStart() {
   stepEnd(`${green(G.ok)} proxy is up · chat requests now rotate across your keys`);
   const col = STEP.indent + STEP_DROP;
   console.log('');
-  console.log(`${' '.repeat(col)}${accent(pad('t proxy status', 17))}${dim('view live stats')}`);
-  console.log(`${' '.repeat(col)}${accent(pad('t proxy stop', 17))}${dim('stop the engine')}`);
+  console.log(`${' '.repeat(col)}${accent(pad('kf proxy status', 17))}${dim('view live stats')}`);
+  console.log(`${' '.repeat(col)}${accent(pad('kf proxy stop', 17))}${dim('stop the engine')}`);
   return 0;
 }
 
@@ -5134,7 +5180,7 @@ async function cmdProxyStop() {
 
 /**
  * Compose and print the four proxy cards — STATUS, TRAFFIC, WALLET HEALTH and
- * ROUTING PIPELINE. Shared by `t proxy status` and the interactive control
+ * ROUTING PIPELINE. Shared by `kf proxy status` and the interactive control
  * screen. Two cards sit side by side on a normal terminal and stack when the
  * window is narrow (< 60 columns). Returns the data it rendered.
  */
@@ -5243,7 +5289,7 @@ async function cmdProxyStatus() {
 const WATCH_TAIL = 8;
 
 /**
- * Reformat one raw proxy.log line the way `t proxy watch` shows it:
+ * Reformat one raw proxy.log line the way `kf proxy watch` shows it:
  *   [21:03:00] 200 · key: …K-n5 · 340ms
  *   [21:04:12] 429 · key: …K-n5 (rotating to …ktFE)
  * Returns null for blank lines; lifecycle lines (listening, stopping) are dimmed.
@@ -5283,7 +5329,7 @@ function printRecentRequests(n = 10) {
 }
 
 /**
- * `t proxy watch [n] [--once]`: follow ~/.tokenharbor/proxy.log and print each
+ * `kf proxy watch [n] [--once]`: follow ~/.keyflow/proxy.log and print each
  * attempt in a short, colourised form. Seeds with the last few requests, then
  * tails new lines every 300ms. Ctrl-C (or SIGTERM) stops it cleanly.
  */
@@ -5297,13 +5343,13 @@ async function cmdProxyWatch(args = []) {
   }
 
   if (once) {
-    panel('Token Harbor · live traffic', 'once ');
+    panel('KeyFlow · live traffic', 'once ');
     console.log('');
     if (!printRecentRequests(tailN)) console.log(`  ${dim('no requests logged yet')}`);
     return 0;
   }
 
-  panel('Token Harbor · live traffic', `${green(G.dot)} ${bold('LIVE')} `);
+  panel('KeyFlow · live traffic', `${green(G.dot)} ${bold('LIVE')} `);
   console.log('');
   if (!pid) console.log(`  ${yellow('!')} ${dim('proxy is not running — new lines appear when it starts')}`);
   console.log(`  ${dim(`watching ${P.proxyLog.replace(HOME, '~')} — press q to quit`)}`);
@@ -5425,7 +5471,7 @@ async function proxyScreen() {
     }
     if (choice === 'w') {
       console.log('');
-      panel('Token Harbor · recent traffic', `${stats.totalRequests} req · ${stats.totalRotations} rot `);
+      panel('KeyFlow · recent traffic', `${stats.totalRequests} req · ${stats.totalRotations} rot `);
       console.log('');
       if (!printRecentRequests(10)) console.log(`  ${dim('no requests logged yet')}`);
       await holdPrompt();
@@ -5444,7 +5490,7 @@ async function cmdProxy(args) {
   if (sub === 'status') return cmdProxyStatus();
   if (sub === 'watch') return cmdProxyWatch(args.slice(1));
   if (sub === '__serve') return runProxyServer();
-  throw new UserError('usage: t proxy start | stop | status | watch [n] [--once]');
+  throw new UserError('usage: kf proxy start | stop | status | watch [n] [--once]');
 }
 
 // ----------------------------------------------------------------------- main
@@ -5467,7 +5513,7 @@ function parseArgs(argv) {
     else if (a === '--fresh') flags.fresh = true;
     else if (a === '--force') flags.force = true;
     else if (a === '--key') flags.keys.push(argv[++i]);
-    else if (a === '--once') rest.push(a); // `t proxy watch --once`
+    else if (a === '--once') rest.push(a); // `kf proxy watch --once`
     else if (a === '--help' || a === '-h') rest.push(a);
     else if (a.startsWith('-')) throw new UserError(`unknown flag ${a}`);
     else rest.push(a);
@@ -5480,20 +5526,20 @@ function helpShort() {
   head('key manager', 'the menu is all you need');
   console.log('');
   // The auto-rotator comes first: it is the tool now.
-  console.log(`  ${pad(accent('t proxy start'), 16)} ${dim('start the auto-rotator (127.0.0.1:8080)')}`);
-  console.log(`  ${pad(accent('t proxy status'), 16)} ${dim('check engine health')}`);
+  console.log(`  ${pad(accent('kf proxy start'), 16)} ${dim('start the auto-rotator (127.0.0.1:8080)')}`);
+  console.log(`  ${pad(accent('kf proxy status'), 16)} ${dim('check engine health')}`);
   console.log('');
-  console.log(`  ${pad(accent('t'), 4)}  ${dim('open the menu')}   ${dim(`${G.back} run everything from here`)}`);
+  console.log(`  ${pad(accent('kf'), 4)}  ${dim('open the menu')}   ${dim(`${G.back} run everything from here`)}`);
   console.log(`  ${pad(accent('h'), 4)}  ${dim('this page')}`);
   console.log(`  ${pad(accent('u'), 4)}  ${dim('update to the latest version')}`);
   console.log(`  ${pad(accent('q'), 4)}  ${dim('quit')}`);
   group('inside the menu');
   for (const [n, label, hint] of MENU) console.log(`  ${pad(accent(n), 4)}  ${pad(txt(label), 22)} ${dim(txt(hint))}`);
   console.log('');
-  console.log(`  ${dim('or type a command directly — with or without the leading')} ${accent('t')}${dim(':')}`);
+  console.log(`  ${dim('or type a command directly — with or without the leading')} ${accent('kf')}${dim(':')}`);
   console.log(`  ${dim('status · keys · doctor · purge · verify · agents …')}`);
   console.log('');
-  console.log(`  ${dim('for scripts & advanced users')}  ${accent('t help --all')}`);
+  console.log(`  ${dim('for scripts & advanced users')}  ${accent('kf help --all')}`);
 }
 
 /** Every direct subcommand — the long tail, for scripts. */
@@ -5502,46 +5548,46 @@ function usage(all = false) {
   head('key manager', 'every command');
   const rows = [
     ['the auto-rotator', [
-      ['t proxy start', 'start the engine on 127.0.0.1:8080'],
-      ['t proxy status', 'check engine health'],
-      ['t proxy watch', 'follow requests live — status, key, latency'],
-      ['t proxy stop', 'stop it and restore the configs'],
+      ['kf proxy start', 'start the engine on 127.0.0.1:8080'],
+      ['kf proxy status', 'check engine health'],
+      ['kf proxy watch', 'follow requests live — status, key, latency'],
+      ['kf proxy stop', 'stop it and restore the configs'],
     ]],
     ['the menu', [
-      ['t', 'open the menu — just pick a number'],
-      ['t setup [KEY]', 'first run: install a key, point the tools at the engine'],
-      ['t doctor', 'check the auto-rotator and every link'],
+      ['kf', 'open the menu — just pick a number'],
+      ['kf setup [KEY]', 'first run: install a key, point the tools at the engine'],
+      ['kf doctor', 'check the auto-rotator and every link'],
     ]],
     ['everyday', [
-      ['t status [--json]', 'proxy state, key health, allowance'],
-      ['t keys', 'the pool: add, remove, quotas'],
-      ['t models [--all]', 'what the key can use'],
-      ['t usage [--json]', 'allowance numbers only'],
+      ['kf status [--json]', 'proxy state, key health, allowance'],
+      ['kf keys', 'the pool: add, remove, quotas'],
+      ['kf models [--all]', 'what the key can use'],
+      ['kf usage [--json]', 'allowance numbers only'],
     ]],
     ['tools', [
-      ['t agents [--all] [--json]', 'what is installed and linked'],
-      ['t connect [id…]', 'wire the tools into the proxy'],
-      ['t restart', 'stop running tools so they reload'],
-      ['t test-glyphs', 'check your terminal renders every glyph'],
+      ['kf agents [--all] [--json]', 'what is installed and linked'],
+      ['kf connect [id…]', 'wire the tools into the proxy'],
+      ['kf restart', 'stop running tools so they reload'],
+      ['kf test-glyphs', 'check your terminal renders every glyph'],
     ]],
     ['advanced / fallback', [
-      ['t add', 'add a key to the pool'],
-      ['t switch', 'pick a key to use directly — rarely needed when the proxy runs'],
-      ['t remove', 'drop a key from the pool'],
-      ['t check <KEY>', 'test a key, change nothing'],
-      ['t set <KEY>', 'install a key, keep the old one'],
-      ['t rotate <KEY>', 'test, install, erase the old everywhere'],
-      ['t purge', 'stop opencode, erase stale keys, verify'],
-      ['t verify', 'exit 1 if a stale key survives'],
-      ['t audit', 'where every key lives'],
+      ['kf add', 'add a key to the pool'],
+      ['kf switch', 'pick a key to use directly — rarely needed when the proxy runs'],
+      ['kf remove', 'drop a key from the pool'],
+      ['kf check <KEY>', 'test a key, change nothing'],
+      ['kf set <KEY>', 'install a key, keep the old one'],
+      ['kf rotate <KEY>', 'test, install, erase the old everywhere'],
+      ['kf purge', 'stop opencode, erase stale keys, verify'],
+      ['kf verify', 'exit 1 if a stale key survives'],
+      ['kf audit', 'where every key lives'],
     ]],
     ['backup', [
-      ['t backup', 'export or import your wallet (menu 4)'],
-      ['t export [path]', 'write a plaintext backup of the wallet'],
-      ['t import <path>', 'merge keys from a backup file'],
+      ['kf backup', 'export or import your wallet (menu 4)'],
+      ['kf export [path]', 'write a plaintext backup of the wallet'],
+      ['kf import <path>', 'merge keys from a backup file'],
     ]],
     ['maintenance', [
-      ['t update', 'download and install the latest version'],
+      ['kf update', 'download and install the latest version'],
     ]],
   ];
   for (const [g, list] of rows) {
@@ -5599,15 +5645,15 @@ async function dispatch(cmd, args, flags) {
     case 'restart':
       return cmdRestart(flags);
     case 'check': {
-      if (!args[0]) throw new UserError('usage: t check <KEY>');
+      if (!args[0]) throw new UserError('usage: kf check <KEY>');
       return await cmdCheck(args[0]);
     }
     case 'set': {
-      if (!args[0]) throw new UserError('usage: t set <KEY>');
+      if (!args[0]) throw new UserError('usage: kf set <KEY>');
       return await cmdSet(args, args[0], flags);
     }
     case 'rotate': {
-      if (!args[0]) throw new UserError('usage: t rotate <KEY>');
+      if (!args[0]) throw new UserError('usage: kf rotate <KEY>');
       return await cmdRotate(args, args[0], flags);
     }
     case 'purge':
@@ -5627,7 +5673,7 @@ async function dispatch(cmd, args, flags) {
     case 'test-glyphs':
       return cmdTestGlyphs();
     case undefined:
-      // bare `t` opens the menu; anything non-interactive gets the help page
+      // bare `kf` opens the menu; anything non-interactive gets the help page
       return IN_TTY && OUT_TTY ? await menu() : usage();
     case 'menu':
       return await menu();
@@ -5646,10 +5692,10 @@ async function main() {
     console.log(VERSION);
     return 0;
   }
-  // Safety net for automated runs: with TH_TEST set, refuse to operate on the
+  // Safety net for automated runs: with KF_TEST set, refuse to operate on the
   // real home directory, so a test that forgets to set HOME can never write to
   // or scrub real credentials.
-  if (process.env.TH_TEST === '1') {
+  if (process.env.KF_TEST === '1') {
     let realHome = '';
     try {
       realHome = os.userInfo().homedir;
@@ -5657,18 +5703,22 @@ async function main() {
       /* no passwd entry for this uid */
     }
     if (realHome && path.resolve(process.env.HOME || '.') === path.resolve(realHome)) {
-      console.error('  th-key: refusing to run with TH_TEST=1 against the real home directory');
+      console.error('  keyflow: refusing to run with KF_TEST=1 against the real home directory');
       console.error('          point HOME at a throwaway directory first');
       process.exit(3);
     }
+  }
+  // First run of the rebranded tool: pull the old ~/.tokenharbor data across.
+  if (migrateLegacyData() && OUT_TTY) {
+    process.stderr.write(`  ${dim(G.idle)} migrated ~/.tokenharbor ${G.to} ~/.keyflow\n`);
   }
   const { flags, rest } = parseArgs(argv);
   const [cmd, ...args] = rest;
   const out = await dispatch(cmd, args, flags);
   if (out === UNKNOWN) {
     console.error(`  ${red(G.no)} no command called "${cmd}"`);
-    console.error(`    ${dim(G.to)} open t and pick a number`);
-    console.error(`      ${dim('advanced: t help --all')}`);
+    console.error(`    ${dim(G.to)} open kf and pick a number`);
+    console.error(`      ${dim('advanced: kf help --all')}`);
     process.exit(2);
   }
   return typeof out === 'number' ? out : 0;
