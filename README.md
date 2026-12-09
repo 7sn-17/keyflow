@@ -103,6 +103,11 @@ cd keyflow
   wallet health at a glance, with the active key in bright cyan. When the proxy
   is stopped it prints a one-line `→ Tip: run kf proxy start` nudge. Doctor checks
   the proxy and each agent's connection.
+- **Web dashboard** — `kf web` (menu item 6) opens a premium dark dashboard in
+  your browser: live stats, a big glowing start/stop toggle for the engine, every
+  key as a glass card with a quota bar and reset date, add/switch/remove without
+  the terminal, and a live traffic log. Served from Node's built-in `http` module
+  (no build step, no packages), bound to `127.0.0.1` only. `kf web stop` closes it.
 
 ## Screenshots
 
@@ -118,12 +123,13 @@ kf          # open the menu — that's all you need
 ```
 
 The menu is a dashboard: proxy status and request counters on top, wallet health
-below. Type a number `1-5`, or any command name (with or without the leading
+below. Type a number `1-6`, or any command name (with or without the leading
 `kf`). The menu uses the same dispatcher as the shell, so every subcommand —
 current or future — works inside the menu automatically.
 
 Direct subcommands are listed under `kf help --all` (for example
-`kf proxy start` — the local rotating proxy).
+`kf proxy start` — the local rotating proxy, or `kf web` — the browser
+dashboard).
 
 ## What it touches
 

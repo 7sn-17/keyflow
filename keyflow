@@ -16,9 +16,11 @@
  *   doctor                   check the proxy + every link in the chain (item 3)
  *   backup                   export or import the wallet (item 4)
  *   setup [KEY]              configure agents + point opencode at the proxy (item 5)
+ *   web                      live dashboard in the browser (item 6)
  *
  * Commands (scripts)
  *   usage [--json]         just the allowance numbers, machine friendly
+ *   web [stop]             live web dashboard on 127.0.0.1:8081 (menu item 6)
  *   audit [--json]         inventory: every file/db holding a thk_ key
  *   models [--all] [--json] what the key can use
  *   agents [--all]         AI tools found / linked
@@ -60,11 +62,11 @@ const readline = require('node:readline');
 const crypto = require('node:crypto');
 const http = require('node:http');
 const https = require('node:https');
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawn } = require('node:child_process');
 
 const HOME = os.homedir();
 const GATEWAY = (process.env.TOKENHARBOR_GATEWAY || 'https://tokenharbor.ai').replace(/\/+$/, '');
-const VERSION = '2.0.0';
+const VERSION = '2.1.0';
 
 // Piping into `head`/`less` closes stdout early; that is not an error.
 for (const stream of [process.stdout, process.stderr]) {
@@ -94,6 +96,8 @@ const P = {
   proxyState: path.join(HOME, '.keyflow', 'proxy.json'),
   proxyStats: path.join(HOME, '.keyflow', 'proxy-stats.json'),
   proxyLog: path.join(HOME, '.keyflow', 'proxy.log'),
+  webPid: path.join(HOME, '.keyflow', 'web.pid'),
+  webState: path.join(HOME, '.keyflow', 'web.json'),
   ocProxyBak: path.join(HOME, '.config', 'opencode', 'opencode.json.proxy.bak'),
 };
 
@@ -152,6 +156,11 @@ function migrateLegacyData() {
 // quota_exceeded JSON error; a dropped socket never crashes the engine.
 const PROXY_HOST = process.env.KF_PROXY_HOST || '127.0.0.1';
 const PROXY_PORT = Number(process.env.KF_PROXY_PORT) || 8080;
+// The live dashboard. 127.0.0.1 only; if 8081 is taken it walks up a short
+// range and records the port it landed on in ~/.keyflow/web.json.
+const WEB_HOST = process.env.KF_WEB_HOST || '127.0.0.1';
+const WEB_PORT = Number(process.env.KF_WEB_PORT) || 8081;
+const WEB_PORT_MAX = WEB_PORT + 20;
 const PROXY_KEY = 'proxy'; // the placeholder opencode sends; the real key is injected here
 const PROXY_URL = `http://${PROXY_HOST}:${PROXY_PORT}`;
 const PROXY_BASE = `${PROXY_URL}/v1`;
@@ -4133,6 +4142,7 @@ const MENU = [
   ['3', 'Doctor', 'check proxy & agent connections'],
   ['4', 'Backup & Restore', 'export or import your wallet'],
   ['5', 'Setup & Link', 'point agents at the auto-rotator'],
+  ['6', 'Web Dashboard', 'live dashboard in your browser'],
 ];
 
 let MENU_NOTICE = '';
@@ -4311,6 +4321,7 @@ const MENU_ALIASES = {
   l: 'connect',
   r: 'restart',
   u: 'update',
+  w: 'web',
 };
 
 /** Menu numbers map to the same commands the CLI uses. */
@@ -4318,7 +4329,7 @@ const MENU_ITEM = { '2': 'keys', '3': 'doctor', '4': 'backup' };
 
 function unknownInput(cmd) {
   console.log(`  ${yellow('!')} unknown "${cmd}"`);
-  console.log(`    ${dim(G.idle)} pick a number 1-5, or type a command (try ${accent('help')} for the list)`);
+  console.log(`    ${dim(G.idle)} pick a number 1-6, or type a command (try ${accent('help')} for the list)`);
   console.log(`    ${dim(G.idle)} q to quit`);
 }
 
@@ -4351,6 +4362,7 @@ async function setupAndLink() {
 async function runMenuItem(n) {
   if (n === '1') return proxyScreen();
   if (n === '5') return setupAndLink();
+  if (n === '6') return cmdWeb([]);
   return dispatch(MENU_ITEM[n], [], parseArgs([]).flags);
 }
 
@@ -4381,7 +4393,7 @@ async function menu() {
 
     let acted = true;
     try {
-      if (/^[1-5]$/.test(word)) {
+      if (/^[1-6]$/.test(word)) {
         if ((await runMenuItem(word)) === 'quit') acted = false;
       } else if (word === 'h' || word === '?') {
         helpShort();
@@ -5495,6 +5507,1023 @@ async function cmdProxy(args) {
 
 // ----------------------------------------------------------------------- main
 
+// ---------------------------------------------------------------------- web
+//
+// `kf web` serves a single-page dashboard on 127.0.0.1 (8081, or the next free
+// port). The page is vanilla HTML/CSS/JS — no build step, no packages — and it
+// polls the read-only JSON API below. `kf web stop` shuts the detached server
+// down. All writes still go through the same wallet/config helpers the TUI uses.
+
+const WEB_HTML = String.raw`<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#050506">
+<meta name="color-scheme" content="dark">
+<title>KeyFlow · Dashboard</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23070a0c'/%3E%3Cpath d='M11 8v16M21 8l-7 8 7 8' stroke='%232ee6f6' stroke-width='2.4' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+<style>
+:root{
+  --bg:#050506;
+  --ink:#f5f6f8;
+  --muted:#9aa0ad;
+  --faint:#7e8594;
+  --cyan:#2ee6f6;
+  --cyan-2:#38bdf8;
+  --emerald:#34d399;
+  --amber:#fbbf24;
+  --ruby:#fb7185;
+  --glass:rgba(255,255,255,.045);
+  --stroke:rgba(255,255,255,.085);
+  --stroke-strong:rgba(255,255,255,.14);
+  --radius:16px;
+  --font:'Outfit',system-ui,-apple-system,'Segoe UI',sans-serif;
+  --mono:'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,monospace;
+}
+*{box-sizing:border-box}
+html,body{margin:0}
+body{
+  background:var(--bg);
+  color:var(--ink);
+  font-family:var(--font);
+  font-size:16px;
+  line-height:1.5;
+  min-height:100vh;
+  -webkit-font-smoothing:antialiased;
+  text-rendering:optimizeLegibility;
+  overflow-x:hidden;
+  padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom);
+}
+::selection{background:rgba(46,230,246,.32);color:#fff}
+:focus-visible{outline:2px solid rgba(46,230,246,.72);outline-offset:3px}
+*{scrollbar-width:thin;scrollbar-color:rgba(255,255,255,.16) transparent}
+::-webkit-scrollbar{width:9px;height:9px}
+::-webkit-scrollbar-thumb{background:rgba(255,255,255,.14);border-radius:9px;border:2px solid transparent;background-clip:padding-box}
+::-webkit-scrollbar-thumb:hover{background:rgba(255,255,255,.24);background-clip:padding-box}
+input{caret-color:var(--cyan)}
+
+.aurora{position:fixed;inset:0;z-index:-1;pointer-events:none;
+  background:
+    radial-gradient(58rem 40rem at 10% -10%, rgba(46,230,246,.13), transparent 60%),
+    radial-gradient(48rem 34rem at 102% -4%, rgba(56,189,248,.09), transparent 58%),
+    radial-gradient(62rem 52rem at 50% 118%, rgba(52,211,153,.07), transparent 62%),
+    linear-gradient(180deg,#070709,#050506 42%,#040405);
+}
+.aurora::after{content:"";position:absolute;inset:-20%;pointer-events:none;
+  background:radial-gradient(30rem 24rem at 30% 10%, rgba(46,230,246,.07), transparent 65%);
+  animation:drift 22s ease-in-out infinite alternate;
+}
+@keyframes drift{from{transform:translate3d(-3%,-2%,0) scale(1)}to{transform:translate3d(4%,3%,0) scale(1.08)}}
+
+.wrap{max-width:1120px;margin:0 auto;padding:22px 18px 64px}
+
+/* header */
+.top{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:6px 0 28px}
+.brand{display:flex;align-items:center;gap:12px;min-width:0}
+.mark{width:38px;height:38px;border-radius:11px;display:grid;place-items:center;flex:none;
+  background:linear-gradient(150deg,rgba(46,230,246,.22),rgba(56,189,248,.06));
+  border:1px solid rgba(46,230,246,.28);
+  box-shadow:0 0 24px -8px rgba(46,230,246,.55), inset 0 1px 0 rgba(255,255,255,.16)}
+.mark svg{width:21px;height:21px}
+.logo{font-size:1.6rem;font-weight:800;letter-spacing:-.035em;line-height:1;
+  background:linear-gradient(100deg,#ffffff 0%,#a9f6fc 34%,var(--cyan) 62%,var(--cyan-2) 100%);
+  -webkit-background-clip:text;background-clip:text;color:transparent;
+  padding-right:2px}
+.top-right{display:flex;align-items:center;gap:10px;flex:none}
+.pill{display:inline-flex;align-items:center;gap:9px;padding:8px 14px;border-radius:999px;
+  background:var(--glass);border:1px solid var(--stroke);backdrop-filter:blur(12px);
+  font-size:.8rem;font-weight:500;color:var(--muted);white-space:nowrap;
+  transition:border-color .3s,background .3s,color .3s}
+.pill.on{color:#cfffe9;border-color:rgba(52,211,153,.32);background:rgba(52,211,153,.08)}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--ruby);flex:none;
+  box-shadow:0 0 0 0 rgba(251,113,133,.5);transition:background .3s}
+.pill.on .dot{background:var(--emerald);animation:pulse 2.2s ease-out infinite}
+@keyframes pulse{0%{box-shadow:0 0 0 0 rgba(52,211,153,.5)}70%{box-shadow:0 0 0 9px rgba(52,211,153,0)}100%{box-shadow:0 0 0 0 rgba(52,211,153,0)}}
+.ver{font-family:var(--mono);font-size:.72rem;color:var(--faint);white-space:nowrap}
+
+/* stats */
+.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin-bottom:16px}
+.stat{position:relative;padding:18px 18px 16px;border-radius:var(--radius);
+  background:var(--glass);border:1px solid var(--stroke);backdrop-filter:blur(14px);overflow:hidden}
+.stat::before{content:"";position:absolute;inset:0;border-radius:inherit;padding:1px;pointer-events:none;
+  background:linear-gradient(158deg,rgba(255,255,255,.16),transparent 46%);
+  -webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);
+  -webkit-mask-composite:xor;mask-composite:exclude}
+.stat-label{font-size:.72rem;letter-spacing:.1em;text-transform:uppercase;color:var(--faint);font-weight:500}
+.stat-value{display:block;font-size:clamp(1.55rem,6vw,2.2rem);line-height:1.04;font-weight:700;letter-spacing:-.04em;
+  margin:10px 0 4px;font-variant-numeric:tabular-nums;color:#fff}
+.stat-note{font-size:.76rem;color:var(--muted)}
+
+/* panels */
+.panel,.wallet{position:relative;border-radius:var(--radius);background:var(--glass);
+  border:1px solid var(--stroke);backdrop-filter:blur(14px);padding:20px;margin-bottom:16px}
+.panel-head,.section-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:16px}
+h2{font-size:1.02rem;font-weight:600;letter-spacing:-.012em;margin:0}
+.chip{font-size:.7rem;font-weight:600;letter-spacing:.06em;text-transform:uppercase;padding:5px 10px;border-radius:999px;
+  color:var(--ruby);background:rgba(251,113,133,.1);border:1px solid rgba(251,113,133,.24);transition:all .3s}
+.chip.on{color:var(--emerald);background:rgba(52,211,153,.1);border-color:rgba(52,211,153,.28)}
+.count{font-size:.8rem;color:var(--faint);font-family:var(--mono)}
+
+/* proxy control */
+.proxy-body{display:flex;align-items:center;gap:26px;flex-wrap:wrap}
+.power{position:relative;width:114px;height:114px;flex:none;border-radius:50%;cursor:pointer;
+  border:1px solid var(--stroke-strong);
+  background:radial-gradient(circle at 50% 34%,rgba(255,255,255,.09),rgba(255,255,255,.015) 70%);
+  display:grid;place-items:center;
+  transition:transform .28s cubic-bezier(.22,1,.36,1),box-shadow .35s,border-color .35s,background .35s}
+.power svg{width:38px;height:38px;stroke:var(--muted);transition:stroke .3s,filter .3s}
+.power:hover{transform:translateY(-2px)}
+.power:active{transform:translateY(0) scale(.99)}
+.power.on{border-color:rgba(52,211,153,.5);
+  box-shadow:0 0 0 1px rgba(52,211,153,.22),0 0 42px rgba(52,211,153,.24),inset 0 0 34px rgba(52,211,153,.12);
+  background:radial-gradient(circle at 50% 34%,rgba(52,211,153,.16),rgba(52,211,153,.02) 70%)}
+.power.on svg{stroke:var(--emerald);filter:drop-shadow(0 0 10px rgba(52,211,153,.7))}
+.power-ring{position:absolute;inset:-8px;border-radius:50%;border:1px solid transparent;pointer-events:none}
+.power.on .power-ring{border-color:rgba(52,211,153,.3);animation:halo 2.4s ease-out infinite}
+@keyframes halo{0%{transform:scale(.95);opacity:.85}70%{transform:scale(1.08);opacity:0}100%{opacity:0}}
+.proxy-meta{flex:1;min-width:220px}
+.keyline{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:10px 0;border-bottom:1px solid rgba(255,255,255,.06)}
+.keyline:last-of-type{border-bottom:0}
+.meta-label{font-size:.78rem;color:var(--faint)}
+.mono{font-family:var(--mono);font-size:.84rem}
+.keyval{color:var(--cyan);font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hint{font-size:.8rem;color:var(--muted);margin:10px 0 0}
+
+/* wallet */
+.wallet-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(272px,1fr));gap:14px}
+.keycard{position:relative;border-radius:14px;padding:16px;background:rgba(255,255,255,.035);
+  border:1px solid var(--stroke);
+  transition:transform .28s cubic-bezier(.22,1,.36,1),border-color .28s,box-shadow .28s}
+.keycard:hover{transform:translateY(-3px);border-color:var(--stroke-strong);box-shadow:0 20px 42px -26px rgba(0,0,0,.95)}
+.keycard.active{border-color:rgba(46,230,246,.42);
+  box-shadow:0 0 0 1px rgba(46,230,246,.16),0 0 34px -8px rgba(46,230,246,.4)}
+.keycard.exhausted{border-color:rgba(251,113,133,.26)}
+.keycard-top{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.keyname{color:#dfe5ee;font-size:.82rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tag{display:inline-flex;align-items:center;gap:6px;font-size:.7rem;font-weight:600;letter-spacing:.05em;text-transform:uppercase;padding:4px 9px;border-radius:999px;flex:none}
+.tag.ok{color:var(--emerald);background:rgba(52,211,153,.1);border:1px solid rgba(52,211,153,.22)}
+.tag.bad{color:var(--ruby);background:rgba(251,113,133,.1);border:1px solid rgba(251,113,133,.24)}
+.tag.live{color:var(--cyan);background:rgba(46,230,246,.1);border:1px solid rgba(46,230,246,.26)}
+.tag.live .dot{width:6px;height:6px;background:var(--cyan);animation:pulse 2.2s ease-out infinite}
+.quota{display:flex;align-items:baseline;gap:6px;margin-top:16px}
+.quota-pct{font-size:1.9rem;font-weight:700;letter-spacing:-.04em;line-height:1;font-variant-numeric:tabular-nums;color:var(--emerald);transition:color .3s}
+.quota-pct.warn{color:var(--amber)}
+.quota-pct.bad{color:var(--ruby)}
+.quota-unit{font-size:.76rem;color:var(--faint)}
+.track{height:7px;border-radius:999px;background:rgba(255,255,255,.07);overflow:hidden;margin:12px 0 10px}
+.fill{display:block;height:100%;border-radius:inherit;width:0;
+  background:linear-gradient(90deg,var(--emerald),#a3e635);
+  transition:width .85s cubic-bezier(.22,1,.36,1)}
+.fill.warn{background:linear-gradient(90deg,var(--amber),#f59e0b)}
+.fill.bad{background:linear-gradient(90deg,var(--ruby),#f43f5e)}
+.keymeta{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:.74rem;color:var(--faint)}
+.keymeta .mono{font-size:.74rem;color:var(--muted)}
+.actions{display:flex;gap:8px;margin-top:15px}
+.empty{padding:34px 18px;text-align:center;border-radius:14px;border:1px dashed rgba(255,255,255,.12);color:var(--muted);font-size:.88rem}
+
+/* buttons */
+.btn{border:0;font-family:inherit;font-size:.8rem;font-weight:600;padding:9px 14px;border-radius:10px;cursor:pointer;
+  transition:transform .18s,background .2s,box-shadow .2s,color .2s,border-color .2s}
+.btn:active{transform:translateY(1px)}
+.btn:disabled{opacity:.45;cursor:not-allowed;transform:none}
+.btn.primary{background:linear-gradient(135deg,var(--cyan),var(--cyan-2));color:#04222a;
+  box-shadow:0 8px 22px -10px rgba(46,230,246,.75)}
+.btn.primary:hover{transform:translateY(-1px);box-shadow:0 13px 30px -10px rgba(46,230,246,.9)}
+.btn.ghost{background:rgba(255,255,255,.04);color:var(--ink);border:1px solid var(--stroke)}
+.btn.ghost:hover{border-color:rgba(46,230,246,.55);color:#e3fcff;box-shadow:0 0 20px -6px rgba(46,230,246,.55)}
+.btn.danger{background:transparent;color:var(--ruby);border:1px solid rgba(251,113,133,.3);margin-left:auto;padding:9px 11px;display:grid;place-items:center}
+.btn.danger:hover{background:rgba(251,113,133,.12);border-color:rgba(251,113,133,.55)}
+.btn.danger svg{width:16px;height:16px}
+
+/* add key */
+.add-hint{font-size:.76rem;color:var(--faint);font-weight:400;text-align:right}
+.add-form{display:flex;gap:10px}
+.add-form input{flex:1;min-width:0;background:rgba(0,0,0,.36);border:1px solid var(--stroke);
+  color:var(--ink);border-radius:11px;padding:12px 14px;font-size:.88rem;font-family:var(--mono);
+  transition:border-color .2s,box-shadow .2s}
+.add-form input::placeholder{color:#848c9b}
+.add-form input:focus{border-color:rgba(46,230,246,.6);box-shadow:0 0 0 3px rgba(46,230,246,.12);outline:none}
+.form-msg{min-height:1.15em;font-size:.8rem;color:var(--muted);margin:10px 2px 0}
+
+/* traffic */
+.live{display:inline-flex;align-items:center;gap:7px;font-size:.74rem;color:var(--faint);font-family:var(--mono)}
+.live .dot{width:7px;height:7px;background:var(--emerald);animation:pulse 2.2s ease-out infinite}
+.term{font-family:var(--mono);font-size:.785rem;line-height:1.85;background:rgba(0,0,0,.46);
+  border:1px solid var(--stroke);border-radius:12px;padding:12px 14px;max-height:320px;overflow:auto}
+.term-empty{color:var(--faint);padding:10px 2px}
+.logrow{display:grid;grid-template-columns:auto auto auto 1fr auto auto;gap:10px;align-items:baseline;white-space:nowrap}
+.logrow.life{grid-template-columns:auto auto 1fr}
+.logrow .t{color:var(--faint)}
+.method{color:#8b93a1;font-size:.72rem;font-weight:500}
+.path{color:#c9d1dd;overflow:hidden;text-overflow:ellipsis}
+.path.dim{color:var(--muted)}
+.badge{font-size:.7rem;font-weight:700;padding:2px 7px;border-radius:6px;letter-spacing:.02em;text-align:center}
+.badge.ok{color:#04231a;background:var(--emerald)}
+.badge.warn{color:#3a2600;background:var(--amber)}
+.badge.err{color:#3a0710;background:var(--ruby)}
+.badge.info{color:var(--muted);background:rgba(255,255,255,.08)}
+.keytag{color:var(--cyan);font-size:.74rem}
+.ms{color:var(--faint);font-size:.74rem}
+
+/* footer + toast */
+.foot{display:flex;align-items:center;justify-content:center;gap:8px;padding:10px 0 0;
+  font-size:.74rem;color:var(--faint);font-family:var(--mono)}
+.foot-sep{opacity:.5}
+.toast{position:fixed;left:50%;bottom:24px;transform:translate(-50%,22px);opacity:0;pointer-events:none;
+  background:rgba(16,18,22,.94);border:1px solid var(--stroke-strong);backdrop-filter:blur(14px);
+  padding:11px 18px;border-radius:12px;font-size:.85rem;max-width:90vw;z-index:50;
+  transition:opacity .25s,transform .25s;box-shadow:0 24px 50px -24px rgba(0,0,0,.9)}
+.toast.show{opacity:1;transform:translate(-50%,0)}
+.toast.err{border-color:rgba(251,113,133,.5);color:#ffe1e6}
+.toast.ok{border-color:rgba(52,211,153,.5);color:#d7ffee}
+
+@media(max-width:640px){
+  .wrap{padding:16px 14px 52px}
+  .logo{font-size:1.42rem}
+  .mark{width:34px;height:34px}
+  .ver{display:none}
+  .stats{gap:9px}
+  .stat{padding:13px 12px 12px}
+  .stat-label{font-size:.7rem;letter-spacing:.06em}
+  .stat-value{margin:7px 0 2px}
+  .stat-note{display:none}
+  .panel,.wallet{padding:16px}
+  .proxy-body{gap:18px}
+  .power{width:96px;height:96px}
+  .power svg{width:32px;height:32px}
+  .wallet-grid{grid-template-columns:1fr}
+  .add-hint{display:none}
+  .add-form{flex-direction:column}
+  .add-form .btn{padding:12px}
+  .logrow{gap:8px;font-size:.74rem}
+  .logrow .keytag{display:none}
+  .term{max-height:260px}
+}
+@media(prefers-reduced-motion:reduce){
+  *,*::before,*::after{animation-duration:.001ms!important;animation-iteration-count:1!important;transition-duration:.001ms!important}
+}
+</style>
+</head>
+<body>
+<div class="aurora" aria-hidden="true"></div>
+<div class="wrap">
+  <header class="top">
+    <div class="brand">
+      <span class="mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="url(#kg)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <defs><linearGradient id="kg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#2ee6f6"/></linearGradient></defs>
+          <path d="M7 4v16"/><path d="M18 4l-8 8 8 8"/>
+        </svg>
+      </span>
+      <span class="logo">KeyFlow</span>
+    </div>
+    <div class="top-right">
+      <div class="pill" id="proxyPill"><span class="dot" id="proxyDot"></span><span id="proxyState">Connecting…</span></div>
+      <span class="ver" id="ver">v2.1.0</span>
+    </div>
+  </header>
+
+  <section class="stats" aria-label="Overview">
+    <article class="stat">
+      <span class="stat-label">Uptime</span>
+      <strong class="stat-value" id="statUptime">—</strong>
+      <span class="stat-note" id="statUptimeNote">engine idle</span>
+    </article>
+    <article class="stat">
+      <span class="stat-label">Requests</span>
+      <strong class="stat-value" id="statReqs" data-count="0">0</strong>
+      <span class="stat-note">proxied since launch</span>
+    </article>
+    <article class="stat">
+      <span class="stat-label">Rotations</span>
+      <strong class="stat-value" id="statRots" data-count="0">0</strong>
+      <span class="stat-note">automatic failover</span>
+    </article>
+  </section>
+
+  <section class="panel proxy" id="proxyPanel" aria-labelledby="proxyTitle">
+    <div class="panel-head">
+      <h2 id="proxyTitle">Proxy Control</h2>
+      <span class="chip" id="proxyChip">Offline</span>
+    </div>
+    <div class="proxy-body">
+      <button class="power" id="powerBtn" type="button" aria-label="Start proxy">
+        <span class="power-ring" aria-hidden="true"></span>
+        <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 3v9"/><path d="M6.3 6.3a8 8 0 1 0 11.4 0"/>
+        </svg>
+      </button>
+      <div class="proxy-meta">
+        <div class="keyline"><span class="meta-label">Active key</span><span class="mono keyval" id="activeKey">—</span></div>
+        <div class="keyline"><span class="meta-label">Listening on</span><span class="mono" id="listenOn">127.0.0.1:8080</span></div>
+        <p class="hint" id="proxyHint">Start the engine to auto-rotate across your wallet.</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="wallet" aria-labelledby="walletTitle">
+    <div class="section-head">
+      <h2 id="walletTitle">Wallet</h2>
+      <span class="count" id="walletCount">0 keys</span>
+    </div>
+    <div class="wallet-grid" id="walletGrid"></div>
+    <div class="empty" id="walletEmpty" hidden>No keys yet — paste one below to start.</div>
+  </section>
+
+  <section class="panel add" aria-labelledby="addTitle">
+    <div class="panel-head">
+      <h2 id="addTitle">Add a key</h2>
+      <span class="add-hint">stored locally · never leaves this machine</span>
+    </div>
+    <form class="add-form" id="addForm" autocomplete="off">
+      <input id="addInput" type="password" placeholder="thk_live_…" spellcheck="false" autocapitalize="off" aria-label="New KeyFlow key">
+      <button class="btn primary" type="submit" id="addBtn">Add key</button>
+    </form>
+    <p class="form-msg" id="addMsg" role="status"></p>
+  </section>
+
+  <section class="panel traffic" aria-labelledby="trafficTitle">
+    <div class="panel-head">
+      <h2 id="trafficTitle">Live traffic</h2>
+      <span class="live"><span class="dot"></span>last 10 requests</span>
+    </div>
+    <div class="term" id="term" role="log" aria-live="polite"></div>
+  </section>
+
+  <footer class="foot"><span>KeyFlow v2.1.0</span><span class="foot-sep">·</span><span>localhost only</span></footer>
+</div>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+<script>
+(function(){
+  'use strict';
+  var $ = function(id){ return document.getElementById(id); };
+  var fmt = new Intl.NumberFormat('en-US');
+  var last = { running: false, primed: false };
+  var pollTimer = null;
+
+  function esc(v){
+    return String(v == null ? '' : v).replace(/[&<>"]/g, function(c){
+      return c === '&' ? '&amp;' : c === '<' ? '&lt;' : c === '>' ? '&gt;' : '&quot;';
+    });
+  }
+  function dur(sec){
+    if (sec == null || sec < 0) return '—';
+    sec = Math.floor(sec);
+    var h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+    if (h) return h + 'h ' + m + 'm';
+    if (m) return m + 'm ' + s + 's';
+    return s + 's';
+  }
+  function toast(msg, kind){
+    var el = $('toast');
+    el.textContent = msg;
+    el.className = 'toast show' + (kind ? ' ' + kind : '');
+    clearTimeout(el._t);
+    el._t = setTimeout(function(){ el.className = 'toast'; }, 3400);
+  }
+  function api(path, opts){
+    return fetch(path, opts).then(function(r){
+      return r.json().catch(function(){ return {}; }).then(function(j){
+        if (!r.ok){ var e = new Error(j.error || ('Request failed (' + r.status + ')')); e.data = j; throw e; }
+        return j;
+      });
+    });
+  }
+  function countUp(el, target){
+    if (!el) return;
+    var from = Number(el.getAttribute('data-count') || 0);
+    var t0 = performance.now(), d = 720;
+    function step(now){
+      var k = Math.min(1, (now - t0) / d);
+      var e = 1 - Math.pow(1 - k, 3);
+      el.textContent = fmt.format(Math.round(from + (target - from) * e));
+      if (k < 1) requestAnimationFrame(step); else el.setAttribute('data-count', String(target));
+    }
+    requestAnimationFrame(step);
+  }
+  function renderStatus(s){
+    var on = !!(s.proxy && s.proxy.running);
+    last.running = on;
+    $('proxyPill').classList.toggle('on', on);
+    $('proxyState').textContent = on ? 'Proxy Active' : 'Proxy Offline';
+    var chip = $('proxyChip');
+    chip.textContent = on ? 'Running' : 'Offline';
+    chip.className = 'chip' + (on ? ' on' : '');
+    $('proxyPanel').classList.toggle('live', on);
+    var btn = $('powerBtn');
+    btn.classList.toggle('on', on);
+    btn.setAttribute('aria-label', on ? 'Stop proxy' : 'Start proxy');
+    $('statUptime').textContent = on ? dur(s.proxy.uptime) : '—';
+    $('statUptimeNote').textContent = on ? 'engine uptime' : 'engine idle';
+    var reqs = (s.proxy && s.proxy.requests) || 0;
+    var rots = (s.proxy && s.proxy.rotations) || 0;
+    if (!last.primed){ countUp($('statReqs'), reqs); countUp($('statRots'), rots); }
+    else {
+      $('statReqs').textContent = fmt.format(reqs);
+      $('statRots').textContent = fmt.format(rots);
+      $('statReqs').setAttribute('data-count', String(reqs));
+      $('statRots').setAttribute('data-count', String(rots));
+    }
+    $('activeKey').textContent = (s.active && s.active.masked) || '—';
+    var host = (s.proxy && s.proxy.host) || '127.0.0.1';
+    var port = (s.proxy && s.proxy.port) || 8080;
+    $('listenOn').textContent = host + ':' + port;
+    $('proxyHint').textContent = on
+      ? 'Auto-rotating across your wallet. Requests are served live.'
+      : 'Start the engine to auto-rotate across your wallet.';
+    $('ver').textContent = 'v' + s.version;
+    last.primed = true;
+  }
+  function resetLabel(k){
+    if (k.reset_in_days != null) return k.reset_in_days <= 0 ? 'reset due' : 'resets in ' + k.reset_in_days + 'd';
+    if (k.last_reset) return 'reset ' + k.last_reset.slice(0, 10);
+    return 'no reset data';
+  }
+  function trashSvg(){
+    return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16"/><path d="M9 7V5h6v2"/><path d="M6 7l1 13h10l1-13"/></svg>';
+  }
+  function keyCard(k){
+    var card = document.createElement('article');
+    card.className = 'keycard' + (k.active ? ' active' : '') + (k.exhausted ? ' exhausted' : '');
+    var left = k.left_pct;
+    var shown = left == null ? '—' : left + '%';
+    var tone = left == null ? '' : left >= 50 ? '' : left >= 20 ? ' warn' : ' bad';
+    var status = k.exhausted
+      ? '<span class="tag bad">Exhausted</span>'
+      : k.active
+        ? '<span class="tag live"><span class="dot"></span>Active</span>'
+        : '<span class="tag ok">Healthy</span>';
+    card.innerHTML =
+      '<div class="keycard-top"><span class="mono keyname">' + esc(k.masked) + '</span>' + status + '</div>' +
+      '<div class="quota"><strong class="quota-pct' + tone + '">' + esc(shown) + '</strong><span class="quota-unit">left</span></div>' +
+      '<div class="track"><span class="fill' + tone + '" data-w="' + (left == null ? 0 : left) + '"></span></div>' +
+      '<div class="keymeta"><span>' + esc(resetLabel(k)) + '</span><span class="mono">' + esc(k.id) + '</span></div>' +
+      '<div class="actions">' +
+        '<button class="btn ghost use" type="button" data-id="' + esc(k.id) + '"' + (k.active ? ' disabled' : '') + '>Set Active</button>' +
+        '<button class="btn danger del" type="button" data-id="' + esc(k.id) + '" aria-label="Delete key ' + esc(k.id) + '">' + trashSvg() + '</button>' +
+      '</div>';
+    return card;
+  }
+  function renderKeys(keys){
+    var grid = $('walletGrid');
+    grid.innerHTML = '';
+    (keys || []).forEach(function(k){ grid.appendChild(keyCard(k)); });
+    var n = (keys || []).length;
+    $('walletCount').textContent = n + (n === 1 ? ' key' : ' keys');
+    $('walletEmpty').hidden = n > 0;
+    grid.hidden = n === 0;
+    requestAnimationFrame(function(){
+      grid.querySelectorAll('.fill').forEach(function(f){ f.style.width = f.getAttribute('data-w') + '%'; });
+    });
+  }
+  function renderLogs(logs){
+    var term = $('term');
+    if (!logs || !logs.length){
+      term.innerHTML = '<div class="term-empty">Waiting for the first request…</div>';
+      return;
+    }
+    term.innerHTML = '';
+    logs.forEach(function(l){
+      var row = document.createElement('div');
+      var isLife = l.kind === 'lifecycle';
+      row.className = 'logrow' + (isLife ? ' life' : '');
+      if (isLife){
+        row.innerHTML = '<span class="t">' + esc(l.time) + '</span>' +
+          '<span class="badge info">·</span>' +
+          '<span class="path dim">' + esc(l.path || l.text || '') + '</span>';
+      } else {
+        var cls = l.status >= 200 && l.status < 300 ? 'ok' : l.status === 429 ? 'warn' : 'err';
+        var badge = l.status != null
+          ? '<span class="badge ' + cls + '">' + l.status + '</span>'
+          : '<span class="badge info">··</span>';
+        row.innerHTML = '<span class="t">' + esc(l.time) + '</span>' + badge +
+          '<span class="method">' + esc(l.method || '') + '</span>' +
+          '<span class="path">' + esc(l.path || '') + '</span>' +
+          '<span class="keytag">' + esc(l.key || '') + '</span>' +
+          '<span class="ms">' + (l.ms != null ? l.ms + 'ms' : '') + '</span>';
+      }
+      term.appendChild(row);
+    });
+    term.scrollTop = term.scrollHeight;
+  }
+  function refresh(){
+    return Promise.all([
+      api('/api/status').then(renderStatus).catch(function(){}),
+      api('/api/keys').then(function(d){ renderKeys(d.keys || []); }).catch(function(){}),
+      api('/api/logs').then(function(d){ renderLogs(d.logs || []); }).catch(function(){})
+    ]);
+  }
+
+  $('powerBtn').addEventListener('click', function(){
+    var btn = this;
+    var wasRunning = last.running;
+    btn.disabled = true;
+    api(wasRunning ? '/api/proxy/stop' : '/api/proxy/start', { method: 'POST' })
+      .then(function(){ toast(wasRunning ? 'Proxy stopped' : 'Proxy started', 'ok'); return refresh(); })
+      .catch(function(e){ toast(e.message, 'err'); })
+      .then(function(){ btn.disabled = false; });
+  });
+
+  $('addForm').addEventListener('submit', function(ev){
+    ev.preventDefault();
+    var input = $('addInput');
+    var key = input.value.trim();
+    if (!key){ toast('Paste a key first', 'err'); return; }
+    var b = $('addBtn');
+    b.disabled = true;
+    $('addMsg').textContent = 'Adding…';
+    api('/api/keys/add', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ key: key }) })
+      .then(function(){ input.value = ''; $('addMsg').textContent = 'Key added to your wallet.'; toast('Key added', 'ok'); return refresh(); })
+      .catch(function(e){ $('addMsg').textContent = ''; toast(e.message, 'err'); })
+      .then(function(){ b.disabled = false; });
+  });
+
+  $('walletGrid').addEventListener('click', function(ev){
+    var use = ev.target.closest('.use');
+    var del = ev.target.closest('.del');
+    if (use){
+      use.disabled = true;
+      api('/api/keys/use', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: use.getAttribute('data-id') }) })
+        .then(function(){ toast('Active key switched', 'ok'); return refresh(); })
+        .catch(function(e){ toast(e.message, 'err'); use.disabled = false; });
+    } else if (del){
+      var id = del.getAttribute('data-id');
+      if (!window.confirm('Remove key ' + id + ' from your wallet?')) return;
+      del.disabled = true;
+      api('/api/keys/remove', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: id }) })
+        .then(function(){ toast('Key removed', 'ok'); return refresh(); })
+        .catch(function(e){ toast(e.message, 'err'); del.disabled = false; });
+    }
+  });
+
+  document.addEventListener('visibilitychange', function(){
+    if (document.hidden){ clearInterval(pollTimer); pollTimer = null; }
+    else if (!pollTimer){ pollTimer = setInterval(refresh, 3000); refresh(); }
+  });
+
+  refresh();
+  pollTimer = setInterval(refresh, 3000);
+})();
+</script>
+</body>
+</html>`;
+
+/** JSON reply with the headers a local, no-cache dashboard wants. */
+function webJson(res, code, obj) {
+  const body = JSON.stringify(obj);
+  res.writeHead(code, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    'x-content-type-options': 'nosniff',
+  });
+  res.end(body);
+}
+
+/** Read and parse a small JSON request body (1 MB cap). */
+function readWebBody(req) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > 1_000_000) { reject(new Error('request body too large')); try { req.destroy(); } catch { /* gone */ } return; }
+      chunks.push(c);
+    });
+    req.on('end', () => {
+      try { resolve(chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {}); }
+      catch { reject(new Error('invalid JSON body')); }
+    });
+    req.on('error', reject);
+  });
+}
+
+function readWebState() {
+  const j = readJson(P.webState, null);
+  return j && typeof j === 'object' ? j : null;
+}
+
+function writeWebState(state) {
+  try {
+    fs.mkdirSync(path.dirname(P.webState), { recursive: true });
+    fs.writeFileSync(P.webState, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
+    fs.chmodSync(P.webState, 0o600);
+  } catch { /* best effort */ }
+}
+
+function currentWebPort() {
+  const st = readWebState();
+  return Number(st && st.port) || WEB_PORT;
+}
+
+function webPidFromFile() {
+  try {
+    const n = Number(fs.readFileSync(P.webPid, 'utf8').trim());
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function webRunning() {
+  const pid = webPidFromFile();
+  return pid && alive(pid) ? pid : 0;
+}
+
+/** `thk_live_…ktFE` — the only form the dashboard ever sees. */
+function webMask(k) {
+  if (!k) return '—';
+  const head = `${String(k).split('_').slice(0, 2).join('_')}_`;
+  return `${head}…${String(k).slice(-4)}`;
+}
+
+/** The wallet, plus the installed key when it is not registered yet. */
+function webWalletEntries() {
+  const entries = readWallet();
+  const cur = currentKey();
+  if (cur && !entries.some((e) => e.key === cur)) entries.unshift(walletEntry({ key: cur }));
+  return entries;
+}
+
+/** Find a wallet entry by id, full key, or key tail. */
+function webFindEntry(entries, id) {
+  if (!id) return null;
+  const needle = String(id);
+  return entries.find((e) => e.id === needle)
+    || entries.find((e) => e.key === needle)
+    || entries.find((e) => e.key.endsWith(needle))
+    || null;
+}
+
+function webNumMs(text) {
+  const m = String(text || '').match(/(\d+)\s*ms/);
+  return m ? Number(m[1]) : null;
+}
+
+/** One proxy.log line as structured data for the traffic view. */
+function webParseLogLine(raw) {
+  const line = String(raw || '');
+  const ts = (line.match(/^\[([^\]]+)\]/) || [])[1] || '';
+  const time = /\d{2}:\d{2}:\d{2}/.test(ts) ? ts.slice(11, 19) : ts.slice(0, 8);
+  const full = line.match(/^\[[^\]]+\]\s+(\S+)\s+(\S+)\s+(?:→|->)\s+(\d{3})\s+\(key:\s*([^)\s]+)\)(.*)$/);
+  if (full) {
+    const [, method, p, status, key, rest] = full;
+    return {
+      time, kind: 'request', method, path: p, status: Number(status), key,
+      rotating_to: (rest.match(/rotating to\s+(\S+)/) || [])[1] || null,
+      ms: webNumMs(rest), text: line,
+    };
+  }
+  const loose = line.match(/^\[[^\]]+\]\s+(\S+)\s+(\S+)\s+(?:→|->)\s+(\d{3})(.*)$/);
+  if (loose) {
+    return { time, kind: 'request', method: loose[1], path: loose[2], status: Number(loose[3]), key: null, ms: webNumMs(loose[4]), text: line };
+  }
+  const rest = line.replace(/^\[[^\]]+\]\s*/, '').trim();
+  return { time, kind: 'lifecycle', method: null, path: rest, status: null, key: null, ms: null, text: line };
+}
+
+function webLogsPayload(limit = 10) {
+  let text = '';
+  try { text = fs.readFileSync(P.proxyLog, 'utf8'); } catch { return []; }
+  return text.split('\n').filter((l) => l.trim()).slice(-limit).map(webParseLogLine);
+}
+
+async function webStatusPayload() {
+  const pid = proxyRunning();
+  const st = proxyState() || {};
+  const stats = readProxyStats();
+  const entries = webWalletEntries();
+  const health = walletHealth(entries);
+  const avg = walletAverageLeft(entries);
+  const cur = currentKey();
+  const live = proxyRunning() ? await proxyActiveId() : '';
+  const active = entries.find((e) => e.key === cur || (live && (e.id === live || e.key.endsWith(live)))) || null;
+  return {
+    version: VERSION,
+    web: { host: WEB_HOST, port: currentWebPort() },
+    proxy: {
+      running: !!pid,
+      pid: pid || null,
+      host: PROXY_HOST,
+      port: proxyListenPort(),
+      uptime: pid && st.started ? Math.max(0, Math.round((Date.now() - st.started) / 1000)) : null,
+      requests: stats.totalRequests,
+      rotations: stats.totalRotations,
+    },
+    active: active ? { id: active.id, masked: webMask(active.key) } : null,
+    wallet: { total: health.total, healthy: health.healthy, exhausted: health.exhausted, avg_left: avg },
+  };
+}
+
+async function webKeysPayload() {
+  const entries = webWalletEntries();
+  const cur = currentKey();
+  const live = proxyRunning() ? await proxyActiveId() : '';
+  return entries.map((e) => {
+    const used = Number(e.last_used_pct);
+    const known = Number.isFinite(used);
+    return {
+      id: e.id,
+      masked: webMask(e.key),
+      label: e.label || null,
+      used_pct: known ? used : null,
+      left_pct: known ? Math.max(0, Math.min(100, 100 - used)) : null,
+      last_reset: e.last_reset || null,
+      reset_in_days: e.last_reset ? daysUntil(e.last_reset) : null,
+      last_checked: e.last_checked || null,
+      exhausted: entryExhausted(e),
+      active: e.key === cur || !!(live && (e.id === live || e.key.endsWith(live))),
+    };
+  });
+}
+
+async function webAddKey(raw) {
+  const key = String(raw || '').trim();
+  if (!/^thk_[a-z]+_[A-Za-z0-9_-]{20,}$/.test(key)) {
+    return { ok: false, code: 400, error: 'That does not look like a KeyFlow key (thk_live_…).' };
+  }
+  if (readWallet().some((e) => e.key === key)) {
+    return { ok: false, code: 409, error: 'That key is already in your wallet.' };
+  }
+  walletUpsert(key);
+  if (!currentKey()) { try { setActiveKey(key); } catch { /* best effort */ } }
+  const entry = readWallet().find((e) => e.key === key) || null;
+  return { ok: true, entry: entry ? { id: entry.id, masked: webMask(entry.key) } : null };
+}
+
+async function webUseKey(id) {
+  const entries = webWalletEntries();
+  const e = webFindEntry(entries, id);
+  if (!e) return { ok: false, code: 404, error: 'Key not found.' };
+  setActiveKey(e.key);
+  if (proxyRunning()) {
+    const ok = await proxyUseKey(e.key);
+    if (ok) { try { writeProxyState({ active: e.id }); } catch { /* best effort */ } }
+  }
+  return { ok: true, active: { id: e.id, masked: webMask(e.key) } };
+}
+
+function clearActiveKey() {
+  try {
+    const cfg = readJson(P.thConfig, {}) || {};
+    cfg.key = '';
+    writeAtomic(P.thConfig, () => `${JSON.stringify(cfg, null, 2)}\n`, false);
+  } catch { /* best effort */ }
+}
+
+async function webRemoveKey(id) {
+  const entries = webWalletEntries();
+  const e = webFindEntry(entries, id);
+  if (!e) return { ok: false, code: 404, error: 'Key not found.' };
+  const wasActive = currentKey() === e.key;
+  const next = walletDrop(e.key);
+  if (wasActive) {
+    const fallback = next.find((x) => !entryExhausted(x)) || next[0] || null;
+    if (fallback) {
+      setActiveKey(fallback.key);
+      if (proxyRunning()) await proxyUseKey(fallback.key);
+    } else {
+      clearActiveKey();
+    }
+  }
+  return { ok: true, removed: e.id, remaining: next.length };
+}
+
+/** Start the proxy engine quietly for the dashboard (no TUI output). */
+async function startProxyEngine() {
+  if (proxyRunning()) return { ok: true, already: true };
+  if (!currentKey() && !readWallet().length) {
+    return { ok: false, code: 409, error: 'No key installed — add one first.' };
+  }
+  const pid = await spawnProxyServer();
+  if (!pid) return { ok: false, code: 502, error: `Could not start the proxy on ${PROXY_HOST}:${PROXY_PORT}.` };
+  try { await configureAgentsForProxy(); } catch { /* the engine is what matters */ }
+  try { wakeLock(true); } catch { /* optional */ }
+  return { ok: true, pid };
+}
+
+/** Stop the proxy engine and put agent configs back on the gateway. */
+async function stopProxyEngine() {
+  const proxied = proxiedFiles();
+  const pid = proxyRunning();
+  if (pid) stopProcess(pid);
+  try { fs.rmSync(P.proxyPid, { force: true }); } catch { /* gone */ }
+  try { fs.rmSync(P.proxyState, { force: true }); } catch { /* gone */ }
+  try { restoreProxyOpencode(); } catch { /* best effort */ }
+  try { restoreProxiedAgents(proxied); } catch { /* best effort */ }
+  try { wakeLock(false); } catch { /* optional */ }
+  return { ok: true, stopped: !!pid };
+}
+
+async function handleWebApi(req, res, pathname) {
+  const method = req.method || 'GET';
+  try {
+    if (pathname === '/api/status' && method === 'GET') return webJson(res, 200, await webStatusPayload());
+    if (pathname === '/api/keys' && method === 'GET') return webJson(res, 200, { keys: await webKeysPayload() });
+    if (pathname === '/api/logs' && method === 'GET') return webJson(res, 200, { logs: webLogsPayload(10) });
+
+    if (pathname === '/api/proxy/start' && method === 'POST') {
+      const r = await startProxyEngine();
+      return webJson(res, r.ok ? 200 : (r.code || 400), r);
+    }
+    if (pathname === '/api/proxy/stop' && method === 'POST') {
+      return webJson(res, 200, await stopProxyEngine());
+    }
+    if (pathname === '/api/keys/add' && method === 'POST') {
+      const b = await readWebBody(req);
+      const r = await webAddKey(b.key);
+      return webJson(res, r.ok ? 200 : (r.code || 400), r);
+    }
+    if (pathname === '/api/keys/use' && method === 'POST') {
+      const b = await readWebBody(req);
+      const r = await webUseKey(b.id);
+      return webJson(res, r.ok ? 200 : (r.code || 400), r);
+    }
+    if (pathname === '/api/keys/remove' && method === 'POST') {
+      const b = await readWebBody(req);
+      const r = await webRemoveKey(b.id);
+      return webJson(res, r.ok ? 200 : (r.code || 400), r);
+    }
+    return webJson(res, 404, { ok: false, error: 'not found' });
+  } catch (e) {
+    return webJson(res, 500, { ok: false, error: String((e && e.message) || e) });
+  }
+}
+
+/** Listen on `port`, walking up a short range when the port is taken. */
+function webListen(server, port, maxPort) {
+  return new Promise((resolve, reject) => {
+    const onError = (e) => {
+      if (e && e.code === 'EADDRINUSE' && port < maxPort) {
+        server.removeListener('error', onError);
+        resolve(webListen(server, port + 1, maxPort));
+      } else {
+        reject(e);
+      }
+    };
+    server.once('error', onError);
+    server.listen(port, WEB_HOST, () => {
+      server.removeListener('error', onError);
+      resolve(port);
+    });
+  });
+}
+
+/** The detached server itself (`kf web __serve`) — never returns until stopped. */
+function runWebServer() {
+  const server = http.createServer((req, res) => {
+    res.setHeader('referrer-policy', 'no-referrer');
+    let pathname = '/';
+    try { pathname = new URL(req.url || '/', `http://${WEB_HOST}`).pathname; } catch { /* keep '/' */ }
+    if (req.method === 'GET' && (pathname === '/' || pathname === '/index.html')) {
+      res.writeHead(200, {
+        'content-type': 'text/html; charset=utf-8',
+        'cache-control': 'no-store',
+        'x-content-type-options': 'nosniff',
+      });
+      return res.end(WEB_HTML);
+    }
+    if (pathname.startsWith('/api/')) return handleWebApi(req, res, pathname);
+    res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
+    return res.end('not found');
+  });
+  server.on('clientError', (err, socket) => {
+    try { socket.end('HTTP/1.1 400 Bad Request\r\n\r\n'); } catch { /* gone */ }
+  });
+  server.on('error', (e) => {
+    try { fs.appendFileSync(P.proxyLog, `[${new Date().toISOString()}] web listen failed: ${e && e.message}\n`); } catch { /* gone */ }
+    process.exit(1);
+  });
+  process.on('uncaughtException', (e) => {
+    try { fs.appendFileSync(P.proxyLog, `[${new Date().toISOString()}] web: ${(e && e.message) || e}\n`); } catch { /* gone */ }
+  });
+  process.on('unhandledRejection', (e) => {
+    try { fs.appendFileSync(P.proxyLog, `[${new Date().toISOString()}] web: ${(e && (e.message || e)) || e}\n`); } catch { /* gone */ }
+  });
+  webListen(server, WEB_PORT, WEB_PORT_MAX)
+    .then((port) => {
+      fs.mkdirSync(path.dirname(P.webPid), { recursive: true });
+      fs.writeFileSync(P.webPid, `${process.pid}\n`, { mode: 0o600 });
+      writeWebState({ pid: process.pid, host: WEB_HOST, port, started: Date.now(), url: `http://${WEB_HOST}:${port}` });
+      try { fs.appendFileSync(P.proxyLog, `[${new Date().toISOString()}] web dashboard listening ${WEB_HOST}:${port}\n`); } catch { /* gone */ }
+    })
+    .catch(() => process.exit(1));
+  const shutdown = () => {
+    try { fs.rmSync(P.webPid, { force: true }); } catch { /* gone */ }
+    try { fs.rmSync(P.webState, { force: true }); } catch { /* gone */ }
+    try { server.close(() => process.exit(0)); } catch { process.exit(0); }
+    setTimeout(() => process.exit(0), 1000).unref();
+  };
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
+  return new Promise(() => {}); // stay up until a signal arrives
+}
+
+/** Start the detached dashboard and wait for it to answer; {pid,port} or zeros. */
+async function spawnWebServer() {
+  let script;
+  try { script = fs.realpathSync(process.argv[1]); } catch { script = process.argv[1]; }
+  try { fs.rmSync(P.webState, { force: true }); } catch { /* gone */ }
+  try { fs.rmSync(P.webPid, { force: true }); } catch { /* gone */ }
+  let child;
+  try {
+    child = spawn(process.execPath, [script, 'web', '__serve'], { detached: true, stdio: 'ignore', env: process.env });
+  } catch {
+    return { pid: 0, port: 0 };
+  }
+  child.unref();
+  const pid = child.pid;
+  const deadline = Date.now() + 8000;
+  while (Date.now() < deadline) {
+    const st = readWebState();
+    if (st && Number(st.port) && Number(st.pid) === pid) {
+      try {
+        const r = await fetch(`http://${WEB_HOST}:${st.port}/api/status`, { signal: AbortSignal.timeout(800) });
+        if (r.ok) return { pid, port: Number(st.port) };
+      } catch { /* not up yet */ }
+    }
+    if (!alive(pid)) return { pid: 0, port: 0 };
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ }
+  return { pid: 0, port: 0 };
+}
+
+/** Open the dashboard in the platform browser. Returns the command used, or null. */
+function openBrowser(url) {
+  const isTermux = /com\.termux/.test(String(process.env.PREFIX || '')) || !!process.env.TERMUX_VERSION;
+  const candidates = [];
+  if (isTermux) candidates.push('termux-open-url');
+  if (process.platform === 'darwin') candidates.push('open');
+  candidates.push('xdg-open');
+  if (!isTermux) candidates.push('termux-open-url');
+  for (const cmd of candidates) {
+    try {
+      execFileSync(cmd, [url], { stdio: 'ignore', timeout: 4000 });
+      return cmd;
+    } catch { /* try the next opener */ }
+  }
+  return null;
+}
+
+/** `kf web` (start + open), `kf web stop`, and the internal `__serve`. */
+async function cmdWeb(args = []) {
+  const sub = String((args && args[0]) || '').toLowerCase();
+  if (sub === '__serve') return runWebServer();
+
+  if (sub === 'stop') {
+    const pid = webRunning();
+    const port = currentWebPort();
+    if (pid) stopProcess(pid);
+    try { fs.rmSync(P.webPid, { force: true }); } catch { /* gone */ }
+    try { fs.rmSync(P.webState, { force: true }); } catch { /* gone */ }
+    if (OUT_TTY) {
+      centeredTitle('web stop');
+      stepHead(1, 'dashboard');
+      stepLine(pid ? `${green(G.ok)} dashboard stopped ${dim(`(pid ${pid})`)}` : `${dim(G.idle)} dashboard was not running`);
+      stepGap();
+      stepHead(2, 'ready');
+      stepEnd(`${green(G.ok)} port ${port} is free`);
+    } else {
+      console.log(pid ? 'dashboard stopped' : 'dashboard was not running');
+    }
+    return 0;
+  }
+
+  let pid = webRunning();
+  let port = currentWebPort();
+  const already = !!pid;
+  if (!pid) {
+    const r = await spawnWebServer();
+    if (!r.pid) throw new UserError(`could not start the web dashboard on ${WEB_HOST}:${WEB_PORT}`);
+    pid = r.pid;
+    port = r.port;
+  }
+  const url = `http://${WEB_HOST}:${port}`;
+  // Only a real terminal earns a browser launch; piped runs just print the URL.
+  const opener = OUT_TTY && sub !== 'open' ? openBrowser(url) : null;
+  if (OUT_TTY) {
+    centeredTitle('web dashboard');
+    stepHead(1, 'server');
+    stepLine(already
+      ? `${dim(G.idle)} already running on ${accent(url)} ${dim(`(pid ${pid})`)}`
+      : `${green(G.ok)} running on ${accent(url)} ${dim(`(pid ${pid})`)}`);
+    stepLine(`${green(G.ok)} bound to ${WEB_HOST} — this machine only`);
+    stepGap();
+    stepHead(2, 'browser');
+    stepLine(opener ? `${green(G.ok)} opened with ${dim(opener)}` : `${yellow('!')} open ${accent(url)} in your browser`);
+    stepGap();
+    stepHead(3, 'ready');
+    stepEnd(`${green(G.ok)} live dashboard · stop it with ${accent('kf web stop')}`);
+  } else {
+    console.log(url);
+  }
+  return 0;
+}
+
 function parseArgs(argv) {
   const flags = { yes: false, dryRun: false, connect: false, keepOld: false, keys: [], json: false };
   const rest = [];
@@ -5528,6 +6557,7 @@ function helpShort() {
   // The auto-rotator comes first: it is the tool now.
   console.log(`  ${pad(accent('kf proxy start'), 16)} ${dim('start the auto-rotator (127.0.0.1:8080)')}`);
   console.log(`  ${pad(accent('kf proxy status'), 16)} ${dim('check engine health')}`);
+  console.log(`  ${pad(accent('kf web'), 16)} ${dim('live dashboard in your browser')}`);
   console.log('');
   console.log(`  ${pad(accent('kf'), 4)}  ${dim('open the menu')}   ${dim(`${G.back} run everything from here`)}`);
   console.log(`  ${pad(accent('h'), 4)}  ${dim('this page')}`);
@@ -5552,6 +6582,10 @@ function usage(all = false) {
       ['kf proxy status', 'check engine health'],
       ['kf proxy watch', 'follow requests live — status, key, latency'],
       ['kf proxy stop', 'stop it and restore the configs'],
+    ]],
+    ['the dashboard', [
+      ['kf web', 'open the live web dashboard'],
+      ['kf web stop', 'stop the dashboard'],
     ]],
     ['the menu', [
       ['kf', 'open the menu — just pick a number'],
@@ -5670,6 +6704,8 @@ async function dispatch(cmd, args, flags) {
       return await cmdUpdate();
     case 'proxy':
       return await cmdProxy(args);
+    case 'web':
+      return await cmdWeb(args);
     case 'test-glyphs':
       return cmdTestGlyphs();
     case undefined:

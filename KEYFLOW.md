@@ -34,6 +34,7 @@ the menu itself) can call the same code.
    3  Doctor               check proxy & agent connections
    4  Backup & Restore     export or import your wallet
    5  Setup & Link         configure agents (opencode, etc.)
+   6  Web Dashboard        live dashboard in your browser
 
   ──────────────────────────────────────────────────────────────
    h  Help     q  Quit
@@ -89,11 +90,13 @@ tomorrow, it is reachable from the menu the same day.
 - **4 Backup & Restore** — export or import the wallet.
 - **5 Setup & Link** — (re)writes the agent configs and points `opencode.json` at
   the proxy. It does **not** start the proxy; that is Proxy Control's job.
+- **6 Web Dashboard** — starts the local web dashboard (`kf web`) and opens it in
+  your browser (on Termux via `termux-open-url`). `kf web stop` shuts it down.
 
 Nothing exits the process while you are in the menu — a command runs, prints,
 and the menu comes back. Single letters still work as shortcuts: `s` status,
 `k` keys, `d` doctor, `m` models, `c` purge, `v` verify, `a` audit, `l` connect,
-`r` restart. They are consulted *after* the dispatcher, so a real subcommand can
+`r` restart, `w` web. They are consulted *after* the dispatcher, so a real subcommand can
 never be shadowed by one. After an action the menu waits for **Enter** before
 redrawing, so you can read the output instead of watching it scroll past.
 Pressing `q` (or `0`) to leave a sub-menu redraws the parent immediately — no
@@ -498,6 +501,8 @@ input, so scripts never hang.
 | `kf proxy status` | engine state, listener, active key |
 | `kf proxy watch` | follow requests live — status, key, latency |
 | `kf proxy stop` | stop the proxy and restore `opencode.json` |
+| `kf web` | open the live web dashboard on `127.0.0.1:8081` |
+| `kf web stop` | stop the dashboard |
 | `kf help [--all]` | the short page / every command |
 
 Flags: `--dry-run` `--yes` `--force` `--connect` `--keep-old` `--no-history`
@@ -514,6 +519,30 @@ touching `process.stdin` puts a tty into non-blocking mode, so a hand-rolled
 `fs.readSync(0, …)` comes back `0`/`EAGAIN` before you type — which looks exactly
 like Ctrl-D. If the menu ever closes on its own, run `KF_DEBUG=1 kf` and check
 that `IN_TTY`/`OUT_TTY` are true.
+
+## Web dashboard
+
+`kf web` (menu item **6**) starts a single-page dashboard on `127.0.0.1:8081` —
+the next free port if 8081 is taken — and opens it in your browser (on Termux via
+`termux-open-url`). It is served by the same program over Node's built-in `http`
+module: no build step, no dependencies, no external packages. The page is dark,
+mobile-first, and polls a read-only JSON API every three seconds, so the numbers
+move without a refresh.
+
+- **Header** — the KeyFlow wordmark and a pulsing status dot (`Proxy Active`).
+- **Stats** — uptime, requests proxied, and rotations.
+- **Proxy Control** — a glowing start/stop toggle and the active key (masked).
+- **Wallet** — one glass card per key: masked key, a quota bar that runs green →
+  amber → red, the reset date, and `Set Active` / delete. The active card glows
+  and carries a pulsing dot.
+- **Add a key** — paste and add without leaving the browser.
+- **Live traffic** — the last ten requests from `proxy.log`, colour-badged
+  (`200` green, `429` amber).
+
+Every route is bound to `127.0.0.1` only: `GET /`, `GET /api/status`,
+`GET /api/keys`, `GET /api/logs`, `POST /api/proxy/start`,
+`POST /api/proxy/stop`, `POST /api/keys/add`, `POST /api/keys/use`,
+`POST /api/keys/remove`. Stop it with `kf web stop`.
 
 ## Typical run
 
