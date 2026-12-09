@@ -34,7 +34,6 @@ the menu itself) can call the same code.
    3  Doctor               check proxy & agent connections
    4  Backup & Restore     export or import your wallet
    5  Setup & Link         configure agents (opencode, etc.)
-   6  Web Dashboard        live dashboard in your browser
 
   ──────────────────────────────────────────────────────────────
    h  Help     q  Quit
@@ -90,15 +89,11 @@ tomorrow, it is reachable from the menu the same day.
 - **4 Backup & Restore** — export or import the wallet.
 - **5 Setup & Link** — (re)writes the agent configs and points `opencode.json` at
   the proxy. It does **not** start the proxy; that is Proxy Control's job.
-- **6 Web Dashboard** — starts the local control panel (`kf web`) on
-  `127.0.0.1:8081` and opens it in your browser (on Termux via `termux-open-url`).
-  It is the whole tool in a browser — proxy, wallet, quotas, doctor, agents,
-  backup, models and settings. `kf web stop` shuts it down.
 
 Nothing exits the process while you are in the menu — a command runs, prints,
 and the menu comes back. Single letters still work as shortcuts: `s` status,
 `k` keys, `d` doctor, `m` models, `c` purge, `v` verify, `a` audit, `l` connect,
-`r` restart, `w` web. They are consulted *after* the dispatcher, so a real subcommand can
+`r` restart. They are consulted *after* the dispatcher, so a real subcommand can
 never be shadowed by one. After an action the menu waits for **Enter** before
 redrawing, so you can read the output instead of watching it scroll past.
 Pressing `q` (or `0`) to leave a sub-menu redraws the parent immediately — no
@@ -503,8 +498,6 @@ input, so scripts never hang.
 | `kf proxy status` | engine state, listener, active key |
 | `kf proxy watch` | follow requests live — status, key, latency |
 | `kf proxy stop` | stop the proxy and restore `opencode.json` |
-| `kf web` | open the control panel on `127.0.0.1:8081` |
-| `kf web stop` | stop the control panel |
 | `kf help [--all]` | the short page / every command |
 
 Flags: `--dry-run` `--yes` `--force` `--connect` `--keep-old` `--no-history`
@@ -521,37 +514,6 @@ touching `process.stdin` puts a tty into non-blocking mode, so a hand-rolled
 `fs.readSync(0, …)` comes back `0`/`EAGAIN` before you type — which looks exactly
 like Ctrl-D. If the menu ever closes on its own, run `KF_DEBUG=1 kf` and check
 that `IN_TTY`/`OUT_TTY` are true.
-
-## Web control panel
-
-`kf web` (menu item **6**) starts the full control panel on `127.0.0.1:8081` — the
-next free port if 8081 is taken — and opens it in your browser (on Termux via
-`termux-open-url`). It is served by the same program over Node's built-in `http`
-module: no build step, no dependencies, no external packages. It is the whole tool
-in a browser, in the **Console** look — near-black, hairline borders, one emerald
-accent, dense and mobile-first.
-
-**Shell.** Desktop gets a left rail; the phone gets bottom tabs. Views: Overview ·
-Keys · Proxy · Agents · Doctor · Traffic · Settings (on mobile the last three live
-under **More**).
-
-- **Overview** — requests / rotations / uptime, a start-stop toggle, wallet health,
-  and the last few requests.
-- **Keys** — the whole wallet: per-key **Set active · Refresh · Rename · Rotate ·
-  Check · Delete**, plus **Add · Verify · Clean · Export · Import**. Adding verifies
-  the key against the gateway first.
-- **Proxy** — start / stop / restart, the listener and counters, the agents it is
-  pointing at, and a live watch.
-- **Agents** — every tool found, with one-tap **Connect** and **Run setup**.
-- **Doctor** — one health pass (engine, config, active key, wallet depth, leftovers)
-  with per-item **Fix**.
-- **Traffic** — the request log, colour-badged and filterable.
-- **Settings** — version + **Update**, gateway and paths, **Models**, **Audit**, and
-  a danger zone with **Full purge** (typed confirm).
-
-Everything posts to a local JSON API and reuses the same helpers the TUI does, so
-the two never diverge. Every route is bound to `127.0.0.1` only. Stop it with
-`kf web stop`.
 
 ## Typical run
 
@@ -591,6 +553,7 @@ live):
 The local proxy adds its own non-secret state:
 
 - `~/.keyflow/proxy.json`, `proxy.pid`, `proxy-stats.json`, `proxy.log`
+- `~/.keyflow/proxy-crash.log`, `proxy-watchdog.pid` — crash history + watchdog pid
 - `~/.config/opencode/opencode.json.proxy.bak` — the config from before the proxy
 
 Erased on `purge`:
@@ -725,6 +688,23 @@ interactive **1 Proxy Control** screen offers the same snapshot as `w`.
 State lives in `~/.keyflow/proxy.json` + `proxy.pid`; `KF_PROXY_PORT`
 overrides the port and `KF_PROXY_TIMEOUT_MS` the gateway timeout (tests use
 both).
+
+### Staying up on Android
+
+The engine is spawned detached (`setsid` when available) so closing the terminal
+or switching apps never takes it down, and `kf proxy start` grabs a Termux
+wake-lock and posts an ongoing "KeyFlow Proxy Running" notification (removed on
+stop). A global `uncaughtException`/`unhandledRejection` handler writes the full
+stack to `~/.keyflow/proxy-crash.log`, `SIGHUP` is ignored, and `proxy.pid` is
+touched every 10s as a heartbeat.
+
+`kf proxy start` also arms a **watchdog** — a second detached process that checks
+every 10s whether the engine should still be up. If Android killed it, the
+watchdog logs `proxy killed by OS · auto-restarting…` and brings it straight
+back; an explicit `kf proxy stop` clears the "wanted" flag first and retires the
+watchdog, so a stop always sticks. `kf proxy status` prints the last crash reason
+when the engine is down, and `KF_NO_WATCHDOG=1` disables the watchdog (tests use
+it).
 
 ## Safety model
 
