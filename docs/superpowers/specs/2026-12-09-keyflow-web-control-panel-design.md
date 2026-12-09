@@ -66,7 +66,7 @@ daily work, not a status page.
   are undiscoverable on a phone. Rejected.
 
 Visual direction: three options were shown (Console / Aurora Glass / Bento). The
-owner chose **A · Console** — dense, monochrome, one cool accent (indigo), 8–10px
+owner chose **A · Console** — dense, monochrome, one cool accent (emerald), 8–10px
 radii, no glow.
 
 ## Information architecture
@@ -180,7 +180,8 @@ Tokens:
 
 - Background `#08090a`; panels `#0e1013`; wells `#0b0c0e`; hairline `#1c1f24`.
 - Ink `#e9ebee`; muted `#80868f`; dim `#5a6069`.
-- Accent (brand + actions) `#7c8cff`; success `#34d399`; warning `#fbbf24`; danger `#fb7185`.
+- Accent (brand + actions) `#10b981` emerald (hover `#34d399`); success `#34d399`;
+  warning `#fbbf24`; danger `#f43f5e` ruby.
 - Radii 8–10px; 1px borders; no shadow except a soft one on transient overlays.
 - Type: system UI stack for prose; monospace (ui-monospace / JetBrains Mono) for
   keys and numbers; tabular numerals; UI text 10–13px, stat numbers ~18–20px.

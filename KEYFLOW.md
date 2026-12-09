@@ -528,7 +528,7 @@ that `IN_TTY`/`OUT_TTY` are true.
 next free port if 8081 is taken — and opens it in your browser (on Termux via
 `termux-open-url`). It is served by the same program over Node's built-in `http`
 module: no build step, no dependencies, no external packages. It is the whole tool
-in a browser, in the **Console** look — near-black, hairline borders, one indigo
+in a browser, in the **Console** look — near-black, hairline borders, one emerald
 accent, dense and mobile-first.
 
 **Shell.** Desktop gets a left rail; the phone gets bottom tabs. Views: Overview ·
