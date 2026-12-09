@@ -64,7 +64,7 @@ const { execFileSync, spawn } = require('node:child_process');
 
 const HOME = os.homedir();
 const GATEWAY = (process.env.TOKENHARBOR_GATEWAY || 'https://tokenharbor.ai').replace(/\/+$/, '');
-const VERSION = '2.3.2';
+const VERSION = '2.4.0';
 
 // Piping into `head`/`less` closes stdout early; that is not an error.
 for (const stream of [process.stdout, process.stderr]) {
@@ -2243,9 +2243,9 @@ function agentConfigCheck(id, cur) {
  * Answer "why isn't this working?" in one pass: every link in the chain, then
  * the smallest next step that fixes whatever is broken.
  */
-async function cmdDoctor() {
+async function cmdDoctor(flags = {}) {
   const cur = currentKey();
-  panel('KeyFlow · doctor');
+  if (!flags.json) panel('KeyFlow · doctor');
 
   const steps = [];
   const fixes = [];
@@ -2305,6 +2305,12 @@ async function cmdDoctor() {
   steps.push(
     stale ? { ok: false, label: 'leftovers', detail: `${stale} stale location${stale === 1 ? '' : 's'} in logs` } : { ok: true, label: 'leftovers', detail: 'none on disk' }
   );
+
+  if (flags.json) {
+    const checks = steps.map((s) => ({ label: s.label, state: s.ok ? 'ok' : 'fail', detail: s.detail }));
+    console.log(JSON.stringify({ ok: checks.every((c) => c.state === 'ok'), checks }));
+    return checks.some((c) => c.state !== 'ok') ? 1 : 0;
+  }
 
   console.log('');
   printSteps(steps);
@@ -4111,23 +4117,47 @@ function startUpdateCheck() {
 
 /** `kf update`: run the official installer, then tell the user to restart. */
 async function cmdUpdate() {
+  const { spawnSync } = require('node:child_process');
   const url = process.env.TOKENHARBOR_INSTALL_URL
     || 'https://raw.githubusercontent.com/7sn-17/keyflow/main/install.sh';
+  const self = (() => { try { return fs.realpathSync(process.argv[1]); } catch { return process.argv[1]; } })();
+  const backup = path.join(HOME, '.keyflow', 'keyflow.bak');
+  const tmp = path.join(HOME, '.keyflow', `install-${process.pid}.sh`);
   console.log('');
-  info('updating — running the installer');
+  info('updating — fetching the installer');
   console.log('');
+  let failed = null;
   try {
-    const { spawnSync } = require('node:child_process');
-    spawnSync('bash', ['-c', `curl -fsSL ${JSON.stringify(url)} | bash`], { stdio: 'inherit' });
-  } catch { /* the installer prints its own errors */ }
+    // Fetch the installer to disk (no `curl | bash`), syntax-check it, back up
+    // the running tool, run it, then verify the result actually parses.
+    const res = await fetch(url, { headers: { 'user-agent': 'keyflow' }, signal: AbortSignal.timeout(20000) });
+    if (!res.ok) throw new Error(`installer download failed (HTTP ${res.status})`);
+    fs.mkdirSync(path.dirname(tmp), { recursive: true });
+    fs.writeFileSync(tmp, await res.text(), { mode: 0o700 });
+    if (spawnSync('bash', ['-n', tmp], { encoding: 'utf8' }).status !== 0) throw new Error('installer failed its syntax check');
+    try { fs.copyFileSync(self, backup); } catch { /* best effort */ }
+    if (spawnSync('bash', [tmp], { stdio: 'inherit' }).status !== 0) throw new Error('the installer exited non-zero');
+    if (spawnSync(process.execPath, ['--check', self], { encoding: 'utf8' }).status !== 0) throw new Error('the installed file failed node --check');
+  } catch (e) {
+    failed = e;
+    // Roll back to the copy we kept, so a bad release can never brick the tool.
+    try { if (fs.existsSync(backup)) { fs.copyFileSync(backup, self); fs.chmodSync(self, 0o755); } } catch { /* best effort */ }
+  } finally {
+    try { fs.rmSync(tmp, { force: true }); } catch { /* gone */ }
+  }
   console.log('');
-  ok('Updated to the latest version.');
-  console.log(`  ${dim('restart the tool to apply changes.')}`);
+  if (failed) {
+    fail(`update failed: ${failed.message}`);
+    console.log(`  ${dim('the previous version was kept.')}`);
+  } else {
+    ok('Updated to the latest version.');
+    console.log(`  ${dim('restart the tool to apply changes.')}`);
+  }
   if (OUT_TTY && !INTERACTIVE_MENU) {
     process.stdout.write(`\n  ${dim('press Enter to return')} ${accent(G.arrow)} `);
     await readLine('');
   }
-  return 0;
+  return failed ? 1 : 0;
 }
 
 const MENU = [
@@ -4453,6 +4483,55 @@ function saveProxyStats(stats) {
   } catch { /* best effort */ }
 }
 
+/*
+ * Persistence is deferred off the response path. These writes used to run
+ * synchronously *before* the first byte reached the client (stats at request
+ * start, the wallet quota rewrite before `flushHeaders`), which added disk
+ * latency to every request. They are now coalesced onto the next tick: the
+ * client is served first, and the write still lands well before a streamed body
+ * finishes, so `kf keys`/`status` keep reading fresh numbers.
+ */
+const PENDING_QUOTA = new Map();
+let quotaFlushArmed = false;
+function flushQuotaWrites() {
+  quotaFlushArmed = false;
+  if (!PENDING_QUOTA.size) return;
+  const pending = new Map(PENDING_QUOTA);
+  PENDING_QUOTA.clear();
+  try {
+    const entries = readWallet();
+    let dirty = false;
+    for (const e of entries) {
+      const q = pending.get(e.key);
+      if (!q) continue;
+      if (Number.isFinite(q.used)) e.last_used_pct = q.used;
+      if (q.resets) e.last_reset = q.resets; // never wipe a known reset with null
+      e.last_checked = isoMin();
+      dirty = true;
+    }
+    if (dirty) writeWallet(entries);
+  } catch { /* best effort */ }
+}
+function queueQuota(key, used, resets) {
+  PENDING_QUOTA.set(key, { used, resets: resets || null });
+  if (quotaFlushArmed) return;
+  quotaFlushArmed = true;
+  setImmediate(flushQuotaWrites);
+}
+
+let statsFlushArmed = false;
+function queueStatsSave(stats) {
+  if (statsFlushArmed) return;
+  statsFlushArmed = true;
+  setImmediate(() => { statsFlushArmed = false; saveProxyStats(stats); });
+}
+
+/** Flush anything still pending, synchronously (used on shutdown). */
+function flushProxyPersistence(stats) {
+  try { if (stats) saveProxyStats(stats); } catch { /* best effort */ }
+  try { flushQuotaWrites(); } catch { /* best effort */ }
+}
+
 /** One line in ~/.keyflow/proxy.log, timestamp first. */
 function proxyLog(line) {
   try { fs.appendFileSync(P.proxyLog, `[${new Date().toISOString()}] ${line}\n`); } catch { /* best effort */ }
@@ -4460,7 +4539,14 @@ function proxyLog(line) {
 
 /** One line in ~/.keyflow/proxy-crash.log — why the engine left. */
 function proxyCrash(line) {
-  try { fs.appendFileSync(P.proxyCrash, `[${new Date().toISOString()}] ${line}\n`); } catch { /* best effort */ }
+  try {
+    fs.appendFileSync(P.proxyCrash, `[${new Date().toISOString()}] ${line}\n`);
+    // Keep the log bounded: past ~128 KB, retain the most recent 200 lines.
+    if (fs.statSync(P.proxyCrash).size > 128 * 1024) {
+      const kept = fs.readFileSync(P.proxyCrash, 'utf8').split('\n').filter(Boolean).slice(-200);
+      fs.writeFileSync(P.proxyCrash, `${kept.join('\n')}\n`, { mode: 0o600 });
+    }
+  } catch { /* best effort */ }
 }
 
 /** The last `n` lines of the crash log, or '' when the engine never crashed. */
@@ -4599,10 +4685,20 @@ function proxyHealthy(key) {
 function proxyCandidates() {
   const all = proxyRing();
   const healthy = all.filter(proxyHealthy);
-  if (PROXY_ACTIVE && all.includes(PROXY_ACTIVE) && !healthy.includes(PROXY_ACTIVE)) {
-    return [PROXY_ACTIVE, ...healthy];
-  }
-  return healthy;
+  const cur = PROXY_ACTIVE || currentKey();
+  // While the current key is healthy it stays first, so a manual switch sticks.
+  if (cur && healthy.includes(cur)) return [cur, ...healthy.filter((k) => k !== cur)];
+  // The current key looks spent: leading with it would burn a whole round-trip
+  // on a guaranteed 429. Order the healthy keys by most remaining quota instead.
+  const wallet = readWallet();
+  const leftPct = (k) => {
+    const e = wallet.find((x) => x.key === k);
+    const used = e ? Number(e.last_used_pct) : NaN;
+    return Number.isFinite(used) ? Math.max(0, 100 - used) : 50; // unknown → middle
+  };
+  const ordered = healthy.slice().sort((a, b) => leftPct(b) - leftPct(a));
+  if (!ordered.length && cur && all.includes(cur)) return [cur]; // last resort
+  return ordered;
 }
 
 function headerOf(h, name) {
@@ -4613,9 +4709,7 @@ function headerOf(h, name) {
 /** 429 ⇒ remember the key is spent and persist it in the wallet. */
 function markSpent(key, resets) {
   PROXY_SPENT.add(key);
-  const fields = { last_used_pct: 100, last_checked: isoMin() };
-  if (resets) fields.last_reset = resets;
-  try { walletUpsert(key, fields); } catch { /* the wallet may be read-only */ }
+  queueQuota(key, 100, resets || null);
 }
 
 /** A 200 carries fresh allowance headers; fold them back into the wallet. */
@@ -4623,7 +4717,7 @@ function recordQuota(key, upRes) {
   const used = Number(headerOf(upRes.headers, 'x-th-free-used-pct'));
   if (!Number.isFinite(used)) return;
   const resets = headerOf(upRes.headers, 'x-th-free-resets') || null;
-  try { walletRecordQuotas(new Map([[key, { ok: true, used, resets }]])); } catch { /* best effort */ }
+  queueQuota(key, used, resets);
 }
 
 function forwardHeaders(inHeaders, key) {
@@ -4656,9 +4750,12 @@ const PROXY_504_BODY = { error: { message: 'The KeyFlow gateway timed out.', typ
 const PROXY_502_BODY = { error: { message: 'The gateway could not be reached.', type: 'proxy_error', code: 'upstream_unreachable' } };
 
 /**
- * One client request. The body is buffered so a 429 can be retried with another
- * key; the first attempt still streams the request straight through, and every
- * response is piped — so opencode sees SSE chunks the moment they arrive.
+ * One client request. The body is buffered so a 429 — a rejection that cost no
+ * tokens — can be replayed with another key; the first attempt still streams the
+ * request straight through, and every response is piped, so opencode sees SSE
+ * chunks the moment they arrive. Any non-429 failure is NEVER re-sent: that could
+ * double-bill, and every key reaches the same gateway, so a retry wouldn't help.
+ *
  * `stats` is the server's lifetime counter object (requests + rotations); each
  * attempt is written to ~/.keyflow/proxy.log in the wallet's short form.
  *
@@ -4689,7 +4786,7 @@ function proxyRequest(req, res, stats) {
   res.on('finish', freeBody);
   res.on('close', freeBody);
 
-  if (stats) { stats.totalRequests++; saveProxyStats(stats); }
+  if (stats) { stats.totalRequests++; queueStatsSave(stats); }
 
   const ring = proxyCandidates();
   if (!ring.length) {
@@ -4733,7 +4830,7 @@ function proxyRequest(req, res, stats) {
           try { proxyReq.destroy(); } catch { /* already done */ }
           markSpent(key, headerOf(upRes.headers, 'x-th-free-resets'));
           if (nextKey) {
-            if (stats) { stats.totalRotations++; saveProxyStats(stats); }
+            if (stats) { stats.totalRotations++; queueStatsSave(stats); }
             // Move the green ●: record the new active key both in config.json
             // (the pointer every screen reads) and in the engine's own state
             // file, so My Keys can fetch it live even mid-rotation.
@@ -4748,7 +4845,6 @@ function proxyRequest(req, res, stats) {
           else bodyReady().then(() => attempt(idx + 1));
           return;
         }
-        recordQuota(key, upRes);
         proxyLog(`${method} ${url} → ${status} (key: ${proxyKeyMask(key)}) ${Date.now() - started}ms`);
         try {
           res.writeHead(status, clientHeaders(upRes.headers));
@@ -4756,6 +4852,9 @@ function proxyRequest(req, res, stats) {
         } catch { try { res.destroy(); } catch { /* already gone */ } return; }
         res.on('close', () => { try { upRes.destroy(); } catch { /* gone */ } });
         upRes.pipe(res);
+        // Persist the allowance only after the client is already being served,
+        // so no disk write ever delays the first byte.
+        recordQuota(key, upRes);
       }
     );
 
@@ -4774,9 +4873,12 @@ function proxyRequest(req, res, stats) {
         proxyLog(`${method} ${url} → 504 (upstream timeout) ${Date.now() - started}ms`);
         return sendProxy(res, 504, PROXY_504_BODY);
       }
-      if (idx + 1 < ring.length) return ended ? attempt(idx + 1) : bodyReady().then(() => attempt(idx + 1));
-      proxyLog(`${method} ${url} → ${saw429 ? 429 : 502} (${saw429 ? 'all keys exhausted' : 'upstream error'}) ${Date.now() - started}ms`);
-      sendProxy(res, saw429 ? 429 : 502, saw429 ? PROXY_429_BODY : PROXY_502_BODY);
+      // Re-send ONLY on 429 (handled above). Every key talks to the same
+      // gateway, and any other failure may already have been processed there —
+      // retrying would risk a double charge and would not even help a network
+      // error. Surface it and let the client decide.
+      proxyLog(`${method} ${url} → 502 (upstream error) ${Date.now() - started}ms`);
+      sendProxy(res, 502, PROXY_502_BODY);
     });
 
     if (first) {
@@ -4793,6 +4895,23 @@ function proxyRequest(req, res, stats) {
 function runProxyServer() {
   const stats = readProxyStats();
   const server = http.createServer((req, res) => {
+    if (req.url === '/__proxy/metrics') {
+      const entries = readWallet();
+      const wh = walletHealth(entries);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        ok: true, uptime: Math.round(process.uptime()),
+        requests: stats.totalRequests, rotations: stats.totalRotations,
+        watchdog: !!watchdogRunning(),
+        wallet: { total: wh.total, healthy: wh.healthy, exhausted: wh.exhausted },
+        keys: entries.map((e) => ({
+          id: e.id,
+          used_pct: Number.isFinite(Number(e.last_used_pct)) ? Number(e.last_used_pct) : null,
+          spent: PROXY_SPENT.has(e.key),
+        })),
+      }));
+      return;
+    }
     if (req.url === '/__proxy/health' || req.url === '/__proxy/status') {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({
@@ -4801,6 +4920,7 @@ function runProxyServer() {
         active: proxyKeyMask(PROXY_ACTIVE || currentKey()),
         active_id: fragOf(PROXY_ACTIVE || currentKey() || ''),
         requests: stats.totalRequests, rotations: stats.totalRotations,
+        watchdog: !!watchdogRunning(),
       }));
       return;
     }
@@ -4868,10 +4988,20 @@ function runProxyServer() {
   setInterval(() => {
     try { fs.utimesSync(P.proxyPid, new Date(), new Date()); } catch { /* gone */ }
   }, 10_000).unref();
+  // Mutual supervision: if the watchdog has died but the engine is still wanted,
+  // re-arm it — so neither process can orphan the other.
+  const rearmMs = Number(process.env.KF_WATCHDOG_REARM_MS) || 15_000;
+  setInterval(() => {
+    const st = proxyState();
+    if (st && st.want === true && !watchdogRunning()) startProxyWatchdog();
+  }, rearmMs).unref();
   const shutdown = () => {
     proxyLog('stopping');
-    saveProxyStats(stats);
+    flushProxyPersistence(stats);
     try { fs.rmSync(P.proxyPid, { force: true }); } catch { /* gone */ }
+    // Drop idle keep-alive sockets at once so a quiet engine stops promptly,
+    // while in-flight streams still get the short grace window below.
+    try { if (typeof server.closeIdleConnections === 'function') server.closeIdleConnections(); } catch { /* n/a */ }
     try { server.close(() => process.exit(0)); } catch { process.exit(0); }
     setTimeout(() => process.exit(0), 1500).unref();
   };
@@ -4924,19 +5054,42 @@ function watchdogRunning() {
   return pid && alive(pid) ? pid : 0;
 }
 
-/** Arm the detached watchdog, returning its pid or 0. */
+/**
+ * Arm the detached watchdog, returning its pid or 0. The CLI start and the
+ * engine's own re-arm can race, and a fresh watchdog takes a moment to write its
+ * pid file — so the spawn lock is held until that file appears. A concurrent
+ * caller loses the lock and simply waits, guaranteeing exactly one watchdog.
+ */
 async function startProxyWatchdog() {
   if (watchdogMuted()) return 0;
   const running = watchdogRunning();
   if (running) return running;
-  try { fs.rmSync(P.proxyWatchdogPid, { force: true }); } catch { /* gone */ }
-  spawnDetached(['proxy', '__watchdog']);
-  const deadline = Date.now() + 4000;
+  const lock = `${P.proxyWatchdogPid}.lock`;
+  let fd = null;
+  try {
+    fd = fs.openSync(lock, 'wx'); // atomic exclusive create
+  } catch {
+    try {
+      if (Date.now() - fs.statSync(lock).mtimeMs > 10_000) { fs.rmSync(lock, { force: true }); fd = fs.openSync(lock, 'wx'); }
+    } catch { fd = null; }
+  }
+  const release = () => {
+    if (fd === null) return;
+    try { fs.closeSync(fd); } catch { /* gone */ }
+    try { fs.rmSync(lock, { force: true }); } catch { /* gone */ }
+    fd = null;
+  };
+  if (fd !== null && !watchdogRunning()) {
+    try { fs.rmSync(P.proxyWatchdogPid, { force: true }); } catch { /* gone */ }
+    spawnDetached(['proxy', '__watchdog']);
+  }
+  const deadline = Date.now() + 6000;
   while (Date.now() < deadline) {
     const pid = watchdogRunning();
-    if (pid) return pid;
+    if (pid) { release(); return pid; }
     await new Promise((r) => setTimeout(r, 100));
   }
+  release();
   return 0;
 }
 
@@ -5480,7 +5633,23 @@ async function renderProxyCards() {
   return { pid, port, stats, health, cur };
 }
 
-async function cmdProxyStatus() {
+async function cmdProxyStatus(flags = {}) {
+  if (flags.json) {
+    const pid = proxyRunning();
+    const st = proxyState() || {};
+    const stats = readProxyStats();
+    const wallet = readWallet();
+    const health = walletHealth(wallet);
+    console.log(JSON.stringify({
+      running: !!pid, pid: pid || null, host: PROXY_HOST, port: proxyListenPort(),
+      uptime: pid && st.started ? Math.max(0, Math.round((Date.now() - st.started) / 1000)) : null,
+      requests: stats.totalRequests, rotations: stats.totalRotations,
+      wallet: { total: health.total, healthy: health.healthy, exhausted: health.exhausted, avg_left: walletAverageLeft(wallet) },
+      watchdog: !!watchdogRunning(),
+      last_crash: lastCrashText() || null,
+    }));
+    return 0;
+  }
   centeredTitle('proxy status');
   console.log('');
   await renderProxyCards();
@@ -5692,11 +5861,11 @@ async function proxyScreen() {
   }
 }
 
-async function cmdProxy(args) {
+async function cmdProxy(args, flags = {}) {
   const sub = String(args[0] || '').toLowerCase();
   if (sub === 'start') return cmdProxyStart();
   if (sub === 'stop') return cmdProxyStop();
-  if (sub === 'status') return cmdProxyStatus();
+  if (sub === 'status') return cmdProxyStatus(flags);
   if (sub === 'watch') return cmdProxyWatch(args.slice(1));
   if (sub === '__serve') return runProxyServer();
   if (sub === '__watchdog') return runProxyWatchdog();
@@ -5842,7 +6011,7 @@ async function dispatch(cmd, args, flags) {
       // both act on a *chosen* key, so they open the wallet and let you pick
       return await keysScreen();
     case 'doctor':
-      return await cmdDoctor();
+      return await cmdDoctor(flags);
     case 'setup':
     case 'init':
       return await cmdSetup(args[0], flags);
@@ -5879,7 +6048,7 @@ async function dispatch(cmd, args, flags) {
     case 'update':
       return await cmdUpdate();
     case 'proxy':
-      return await cmdProxy(args);
+      return await cmdProxy(args, flags);
     case 'test-glyphs':
       return cmdTestGlyphs();
     case undefined:

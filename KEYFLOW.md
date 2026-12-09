@@ -702,9 +702,29 @@ touched every 10s as a heartbeat.
 every 10s whether the engine should still be up. If Android killed it, the
 watchdog logs `proxy killed by OS · auto-restarting…` and brings it straight
 back; an explicit `kf proxy stop` clears the "wanted" flag first and retires the
-watchdog, so a stop always sticks. `kf proxy status` prints the last crash reason
+watchdog, so a stop always sticks. The engine re-arms the watchdog if *it* dies
+(an exclusive spawn lock guarantees exactly one is ever running), so neither
+process can orphan the other. `kf proxy status` prints the last crash reason
 when the engine is down, and `KF_NO_WATCHDOG=1` disables the watchdog (tests use
 it).
+
+### Fast, and never double-billed
+
+Two promises the engine keeps:
+
+- **It adds no billable request.** It rotates keys **only on a 429** — a rejection
+  the gateway makes *before* generating, so it costs no tokens. Any other failure
+  (5xx, timeout, dropped socket) is surfaced to the agent, never re-sent: every key
+  reaches the same gateway, so retrying wouldn't help and could double-charge.
+- **It stays off the hot path.** The per-request counters and the per-key quota it
+  learns from response headers are written *after* the client is already being
+  served (coalesced onto the next tick), so no disk write ever delays the first
+  byte. Responses stream straight through (`upRes.pipe`), so SSE chunks arrive the
+  moment they reach the phone.
+
+Handy for scripts: `kf proxy status --json` and `kf doctor --json` print machine
+readable objects, and a running engine exposes `GET /__proxy/metrics` (counters,
+wallet health, per-key used %, watchdog state).
 
 ## Safety model
 
