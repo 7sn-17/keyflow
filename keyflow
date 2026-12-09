@@ -66,7 +66,7 @@ const { execFileSync, spawn } = require('node:child_process');
 
 const HOME = os.homedir();
 const GATEWAY = (process.env.TOKENHARBOR_GATEWAY || 'https://tokenharbor.ai').replace(/\/+$/, '');
-const VERSION = '2.1.0';
+const VERSION = '2.2.0';
 
 // Piping into `head`/`less` closes stdout early; that is not an error.
 for (const stream of [process.stdout, process.stderr]) {
@@ -5509,578 +5509,553 @@ async function cmdProxy(args) {
 
 // ---------------------------------------------------------------------- web
 //
-// `kf web` serves a single-page dashboard on 127.0.0.1 (8081, or the next free
-// port). The page is vanilla HTML/CSS/JS — no build step, no packages — and it
-// polls the read-only JSON API below. `kf web stop` shuts the detached server
-// down. All writes still go through the same wallet/config helpers the TUI uses.
+// `kf web` serves the control panel on 127.0.0.1 (8081, or the next free port).
+// The page is vanilla HTML/CSS/JS — no build step, no packages — and talks to
+// the JSON API below, which reuses the same wallet/proxy/agent helpers the TUI
+// does so the two never diverge. `kf web stop` shuts the detached server down.
 
 const WEB_HTML = String.raw`<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#050506">
+<meta name="theme-color" content="#08090a">
 <meta name="color-scheme" content="dark">
-<title>KeyFlow · Dashboard</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23070a0c'/%3E%3Cpath d='M11 8v16M21 8l-7 8 7 8' stroke='%232ee6f6' stroke-width='2.4' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<title>KeyFlow · Control Panel</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2308090a'/%3E%3Cpath d='M11 8v16M21 8l-7 8 7 8' stroke='%237c8cff' stroke-width='2.4' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
 <style>
-:root{
-  --bg:#050506;
-  --ink:#f5f6f8;
-  --muted:#9aa0ad;
-  --faint:#7e8594;
-  --cyan:#2ee6f6;
-  --cyan-2:#38bdf8;
-  --emerald:#34d399;
-  --amber:#fbbf24;
-  --ruby:#fb7185;
-  --glass:rgba(255,255,255,.045);
-  --stroke:rgba(255,255,255,.085);
-  --stroke-strong:rgba(255,255,255,.14);
-  --radius:16px;
-  --font:'Outfit',system-ui,-apple-system,'Segoe UI',sans-serif;
-  --mono:'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,monospace;
-}
 *{box-sizing:border-box}
 html,body{margin:0}
-body{
-  background:var(--bg);
-  color:var(--ink);
-  font-family:var(--font);
-  font-size:16px;
-  line-height:1.5;
-  min-height:100vh;
-  -webkit-font-smoothing:antialiased;
-  text-rendering:optimizeLegibility;
-  overflow-x:hidden;
-  padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom);
+:root{
+  --bg:#08090a; --panel:#0e1013; --well:#0b0c0e; --line:#1c1f24; --line2:#272b31;
+  --ink:#e9ebee; --mut:#80868f; --dim:#5a6069;
+  --acc:#7c8cff; --ok:#34d399; --warn:#fbbf24; --bad:#fb7185;
+  --r:9px; --mono:'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,monospace;
+  --sans:'Inter',system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;
 }
-::selection{background:rgba(46,230,246,.32);color:#fff}
-:focus-visible{outline:2px solid rgba(46,230,246,.72);outline-offset:3px}
-*{scrollbar-width:thin;scrollbar-color:rgba(255,255,255,.16) transparent}
-::-webkit-scrollbar{width:9px;height:9px}
-::-webkit-scrollbar-thumb{background:rgba(255,255,255,.14);border-radius:9px;border:2px solid transparent;background-clip:padding-box}
-::-webkit-scrollbar-thumb:hover{background:rgba(255,255,255,.24);background-clip:padding-box}
-input{caret-color:var(--cyan)}
+body{background:var(--bg);color:var(--ink);font:13px/1.5 var(--sans);-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
+::selection{background:#7c8cff44;color:#fff}
+:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+*{scrollbar-width:thin;scrollbar-color:#2a2e35 transparent}
+::-webkit-scrollbar{width:10px;height:10px}
+::-webkit-scrollbar-thumb{background:#262a30;border-radius:8px;border:3px solid var(--bg);background-clip:padding-box}
+::-webkit-scrollbar-thumb:hover{background:#333842;background-clip:padding-box}
+input,button{font:inherit;color:inherit}
+button{cursor:pointer}
+button:disabled{cursor:not-allowed;opacity:.5}
 
-.aurora{position:fixed;inset:0;z-index:-1;pointer-events:none;
-  background:
-    radial-gradient(58rem 40rem at 10% -10%, rgba(46,230,246,.13), transparent 60%),
-    radial-gradient(48rem 34rem at 102% -4%, rgba(56,189,248,.09), transparent 58%),
-    radial-gradient(62rem 52rem at 50% 118%, rgba(52,211,153,.07), transparent 62%),
-    linear-gradient(180deg,#070709,#050506 42%,#040405);
+/* shell */
+.top{position:sticky;top:0;z-index:20;display:flex;align-items:center;justify-content:space-between;gap:12px;
+  padding:12px 18px;background:color-mix(in srgb,var(--bg) 86%,transparent);backdrop-filter:blur(10px);border-bottom:1px solid var(--line)}
+.brand{display:flex;align-items:center;gap:9px;font-weight:700;letter-spacing:-.02em;font-size:15px}
+.brand svg{width:19px;height:19px}
+.topright{display:flex;align-items:center;gap:10px}
+.pill{display:inline-flex;align-items:center;gap:7px;font-size:11px;color:var(--mut);border:1px solid var(--line);border-radius:999px;padding:5px 11px}
+.pill .dot{width:7px;height:7px;border-radius:50%;background:var(--bad);flex:none}
+.pill.on{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 35%,transparent)}
+.pill.on .dot{background:var(--ok)}
+.ver{font:11px var(--mono);color:var(--dim)}
+@media(max-width:640px){ .ver{display:none} .top{padding:11px 13px} }
+
+.app{display:flex;min-height:calc(100vh - 49px);align-items:flex-start}
+.rail{position:sticky;top:49px;align-self:stretch;width:186px;flex:none;border-right:1px solid var(--line);padding:12px 10px;display:flex;flex-direction:column;gap:2px}
+.rail button{display:flex;align-items:center;gap:10px;width:100%;text-align:left;background:transparent;border:0;border-radius:7px;
+  padding:9px 11px;color:var(--mut);font-size:13px;font-weight:500;transition:background .14s,color .14s}
+.rail button svg{width:15px;height:15px;stroke:currentColor;fill:none;stroke-width:1.7;flex:none}
+.rail button:hover{background:#ffffff08;color:var(--ink)}
+.rail button.on{background:#ffffff0c;color:#fff;box-shadow:inset 2px 0 0 var(--acc)}
+.rail .badge{margin-left:auto;font:10px var(--mono);color:var(--dim)}
+.rail button.on .badge{color:var(--acc)}
+.view{flex:1;min-width:0;padding:18px;max-width:1100px}
+
+.tabs{display:none}
+@media(max-width:820px){
+  .rail{display:none}
+  .view{padding:14px 13px 84px}
+  .tabs{display:flex;position:fixed;left:0;right:0;bottom:0;z-index:30;background:color-mix(in srgb,var(--bg) 92%,transparent);
+    backdrop-filter:blur(12px);border-top:1px solid var(--line);padding-bottom:env(safe-area-inset-bottom)}
+  .tabs button{flex:1;background:transparent;border:0;padding:9px 4px 8px;color:var(--dim);font-size:10px;font-weight:600;letter-spacing:.02em;display:flex;flex-direction:column;align-items:center;gap:3px}
+  .tabs button svg{width:20px;height:20px;stroke:currentColor;fill:none;stroke-width:1.7}
+  .tabs button.on{color:var(--acc)}
 }
-.aurora::after{content:"";position:absolute;inset:-20%;pointer-events:none;
-  background:radial-gradient(30rem 24rem at 30% 10%, rgba(46,230,246,.07), transparent 65%);
-  animation:drift 22s ease-in-out infinite alternate;
-}
-@keyframes drift{from{transform:translate3d(-3%,-2%,0) scale(1)}to{transform:translate3d(4%,3%,0) scale(1.08)}}
 
-.wrap{max-width:1120px;margin:0 auto;padding:22px 18px 64px}
+/* primitives */
+.page{display:flex;flex-direction:column;gap:16px}
+.phead{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.phead h2{margin:0;font-size:17px;font-weight:700;letter-spacing:-.02em}
+.phead .sub{color:var(--dim);font-size:12px}
+.phead .sp{flex:1}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
+@media(max-width:640px){ .grid{gap:8px} }
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);padding:15px}
+.card.pad0{padding:0;overflow:hidden}
+.stat b{display:block;font-size:26px;font-weight:700;letter-spacing:-.03em;font-variant-numeric:tabular-nums;line-height:1.1}
+.stat span{font-size:10.5px;color:var(--dim);text-transform:uppercase;letter-spacing:.09em}
+@media(max-width:640px){ .stat b{font-size:20px} .stat span{font-size:9px;letter-spacing:.05em} .card{padding:12px} }
+.row{display:flex;align-items:center;gap:11px;flex-wrap:wrap}
+.mono{font-family:var(--mono);font-size:12px}
+.mut{color:var(--mut)} .dim{color:var(--dim)}
+.sp{flex:1}
 
-/* header */
-.top{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:6px 0 28px}
-.brand{display:flex;align-items:center;gap:12px;min-width:0}
-.mark{width:38px;height:38px;border-radius:11px;display:grid;place-items:center;flex:none;
-  background:linear-gradient(150deg,rgba(46,230,246,.22),rgba(56,189,248,.06));
-  border:1px solid rgba(46,230,246,.28);
-  box-shadow:0 0 24px -8px rgba(46,230,246,.55), inset 0 1px 0 rgba(255,255,255,.16)}
-.mark svg{width:21px;height:21px}
-.logo{font-size:1.6rem;font-weight:800;letter-spacing:-.035em;line-height:1;
-  background:linear-gradient(100deg,#ffffff 0%,#a9f6fc 34%,var(--cyan) 62%,var(--cyan-2) 100%);
-  -webkit-background-clip:text;background-clip:text;color:transparent;
-  padding-right:2px}
-.top-right{display:flex;align-items:center;gap:10px;flex:none}
-.pill{display:inline-flex;align-items:center;gap:9px;padding:8px 14px;border-radius:999px;
-  background:var(--glass);border:1px solid var(--stroke);backdrop-filter:blur(12px);
-  font-size:.8rem;font-weight:500;color:var(--muted);white-space:nowrap;
-  transition:border-color .3s,background .3s,color .3s}
-.pill.on{color:#cfffe9;border-color:rgba(52,211,153,.32);background:rgba(52,211,153,.08)}
-.dot{width:8px;height:8px;border-radius:50%;background:var(--ruby);flex:none;
-  box-shadow:0 0 0 0 rgba(251,113,133,.5);transition:background .3s}
-.pill.on .dot{background:var(--emerald);animation:pulse 2.2s ease-out infinite}
-@keyframes pulse{0%{box-shadow:0 0 0 0 rgba(52,211,153,.5)}70%{box-shadow:0 0 0 9px rgba(52,211,153,0)}100%{box-shadow:0 0 0 0 rgba(52,211,153,0)}}
-.ver{font-family:var(--mono);font-size:.72rem;color:var(--faint);white-space:nowrap}
-
-/* stats */
-.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin-bottom:16px}
-.stat{position:relative;padding:18px 18px 16px;border-radius:var(--radius);
-  background:var(--glass);border:1px solid var(--stroke);backdrop-filter:blur(14px);overflow:hidden}
-.stat::before{content:"";position:absolute;inset:0;border-radius:inherit;padding:1px;pointer-events:none;
-  background:linear-gradient(158deg,rgba(255,255,255,.16),transparent 46%);
-  -webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);
-  -webkit-mask-composite:xor;mask-composite:exclude}
-.stat-label{font-size:.72rem;letter-spacing:.1em;text-transform:uppercase;color:var(--faint);font-weight:500}
-.stat-value{display:block;font-size:clamp(1.55rem,6vw,2.2rem);line-height:1.04;font-weight:700;letter-spacing:-.04em;
-  margin:10px 0 4px;font-variant-numeric:tabular-nums;color:#fff}
-.stat-note{font-size:.76rem;color:var(--muted)}
-
-/* panels */
-.panel,.wallet{position:relative;border-radius:var(--radius);background:var(--glass);
-  border:1px solid var(--stroke);backdrop-filter:blur(14px);padding:20px;margin-bottom:16px}
-.panel-head,.section-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:16px}
-h2{font-size:1.02rem;font-weight:600;letter-spacing:-.012em;margin:0}
-.chip{font-size:.7rem;font-weight:600;letter-spacing:.06em;text-transform:uppercase;padding:5px 10px;border-radius:999px;
-  color:var(--ruby);background:rgba(251,113,133,.1);border:1px solid rgba(251,113,133,.24);transition:all .3s}
-.chip.on{color:var(--emerald);background:rgba(52,211,153,.1);border-color:rgba(52,211,153,.28)}
-.count{font-size:.8rem;color:var(--faint);font-family:var(--mono)}
-
-/* proxy control */
-.proxy-body{display:flex;align-items:center;gap:26px;flex-wrap:wrap}
-.power{position:relative;width:114px;height:114px;flex:none;border-radius:50%;cursor:pointer;
-  border:1px solid var(--stroke-strong);
-  background:radial-gradient(circle at 50% 34%,rgba(255,255,255,.09),rgba(255,255,255,.015) 70%);
-  display:grid;place-items:center;
-  transition:transform .28s cubic-bezier(.22,1,.36,1),box-shadow .35s,border-color .35s,background .35s}
-.power svg{width:38px;height:38px;stroke:var(--muted);transition:stroke .3s,filter .3s}
-.power:hover{transform:translateY(-2px)}
-.power:active{transform:translateY(0) scale(.99)}
-.power.on{border-color:rgba(52,211,153,.5);
-  box-shadow:0 0 0 1px rgba(52,211,153,.22),0 0 42px rgba(52,211,153,.24),inset 0 0 34px rgba(52,211,153,.12);
-  background:radial-gradient(circle at 50% 34%,rgba(52,211,153,.16),rgba(52,211,153,.02) 70%)}
-.power.on svg{stroke:var(--emerald);filter:drop-shadow(0 0 10px rgba(52,211,153,.7))}
-.power-ring{position:absolute;inset:-8px;border-radius:50%;border:1px solid transparent;pointer-events:none}
-.power.on .power-ring{border-color:rgba(52,211,153,.3);animation:halo 2.4s ease-out infinite}
-@keyframes halo{0%{transform:scale(.95);opacity:.85}70%{transform:scale(1.08);opacity:0}100%{opacity:0}}
-.proxy-meta{flex:1;min-width:220px}
-.keyline{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:10px 0;border-bottom:1px solid rgba(255,255,255,.06)}
-.keyline:last-of-type{border-bottom:0}
-.meta-label{font-size:.78rem;color:var(--faint)}
-.mono{font-family:var(--mono);font-size:.84rem}
-.keyval{color:var(--cyan);font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.hint{font-size:.8rem;color:var(--muted);margin:10px 0 0}
-
-/* wallet */
-.wallet-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(272px,1fr));gap:14px}
-.keycard{position:relative;border-radius:14px;padding:16px;background:rgba(255,255,255,.035);
-  border:1px solid var(--stroke);
-  transition:transform .28s cubic-bezier(.22,1,.36,1),border-color .28s,box-shadow .28s}
-.keycard:hover{transform:translateY(-3px);border-color:var(--stroke-strong);box-shadow:0 20px 42px -26px rgba(0,0,0,.95)}
-.keycard.active{border-color:rgba(46,230,246,.42);
-  box-shadow:0 0 0 1px rgba(46,230,246,.16),0 0 34px -8px rgba(46,230,246,.4)}
-.keycard.exhausted{border-color:rgba(251,113,133,.26)}
-.keycard-top{display:flex;align-items:center;justify-content:space-between;gap:10px}
-.keyname{color:#dfe5ee;font-size:.82rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.tag{display:inline-flex;align-items:center;gap:6px;font-size:.7rem;font-weight:600;letter-spacing:.05em;text-transform:uppercase;padding:4px 9px;border-radius:999px;flex:none}
-.tag.ok{color:var(--emerald);background:rgba(52,211,153,.1);border:1px solid rgba(52,211,153,.22)}
-.tag.bad{color:var(--ruby);background:rgba(251,113,133,.1);border:1px solid rgba(251,113,133,.24)}
-.tag.live{color:var(--cyan);background:rgba(46,230,246,.1);border:1px solid rgba(46,230,246,.26)}
-.tag.live .dot{width:6px;height:6px;background:var(--cyan);animation:pulse 2.2s ease-out infinite}
-.quota{display:flex;align-items:baseline;gap:6px;margin-top:16px}
-.quota-pct{font-size:1.9rem;font-weight:700;letter-spacing:-.04em;line-height:1;font-variant-numeric:tabular-nums;color:var(--emerald);transition:color .3s}
-.quota-pct.warn{color:var(--amber)}
-.quota-pct.bad{color:var(--ruby)}
-.quota-unit{font-size:.76rem;color:var(--faint)}
-.track{height:7px;border-radius:999px;background:rgba(255,255,255,.07);overflow:hidden;margin:12px 0 10px}
-.fill{display:block;height:100%;border-radius:inherit;width:0;
-  background:linear-gradient(90deg,var(--emerald),#a3e635);
-  transition:width .85s cubic-bezier(.22,1,.36,1)}
-.fill.warn{background:linear-gradient(90deg,var(--amber),#f59e0b)}
-.fill.bad{background:linear-gradient(90deg,var(--ruby),#f43f5e)}
-.keymeta{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:.74rem;color:var(--faint)}
-.keymeta .mono{font-size:.74rem;color:var(--muted)}
-.actions{display:flex;gap:8px;margin-top:15px}
-.empty{padding:34px 18px;text-align:center;border-radius:14px;border:1px dashed rgba(255,255,255,.12);color:var(--muted);font-size:.88rem}
-
-/* buttons */
-.btn{border:0;font-family:inherit;font-size:.8rem;font-weight:600;padding:9px 14px;border-radius:10px;cursor:pointer;
-  transition:transform .18s,background .2s,box-shadow .2s,color .2s,border-color .2s}
+.btn{display:inline-flex;align-items:center;gap:7px;border:1px solid var(--line2);background:#ffffff06;border-radius:7px;
+  padding:7px 12px;font-size:12px;font-weight:600;color:var(--ink);transition:background .14s,border-color .14s,transform .1s;white-space:nowrap}
+.btn:hover{background:#ffffff0e;border-color:#363b44}
 .btn:active{transform:translateY(1px)}
-.btn:disabled{opacity:.45;cursor:not-allowed;transform:none}
-.btn.primary{background:linear-gradient(135deg,var(--cyan),var(--cyan-2));color:#04222a;
-  box-shadow:0 8px 22px -10px rgba(46,230,246,.75)}
-.btn.primary:hover{transform:translateY(-1px);box-shadow:0 13px 30px -10px rgba(46,230,246,.9)}
-.btn.ghost{background:rgba(255,255,255,.04);color:var(--ink);border:1px solid var(--stroke)}
-.btn.ghost:hover{border-color:rgba(46,230,246,.55);color:#e3fcff;box-shadow:0 0 20px -6px rgba(46,230,246,.55)}
-.btn.danger{background:transparent;color:var(--ruby);border:1px solid rgba(251,113,133,.3);margin-left:auto;padding:9px 11px;display:grid;place-items:center}
-.btn.danger:hover{background:rgba(251,113,133,.12);border-color:rgba(251,113,133,.55)}
-.btn.danger svg{width:16px;height:16px}
+.btn svg{width:14px;height:14px;stroke:currentColor;fill:none;stroke-width:1.8}
+.btn.pri{background:var(--acc);border-color:var(--acc);color:#0a0b12}
+.btn.pri:hover{background:#8f9cff;border-color:#8f9cff}
+.btn.ok{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 35%,transparent)}
+.btn.danger{color:var(--bad);border-color:color-mix(in srgb,var(--bad) 35%,transparent)}
+.btn.danger:hover{background:color-mix(in srgb,var(--bad) 12%,transparent)}
+.btn.sm{padding:4px 9px;font-size:11px;border-radius:6px}
+.btn.ghost{background:transparent;border-color:transparent;color:var(--mut)}
+.btn.ghost:hover{background:#ffffff0a;color:var(--ink)}
 
-/* add key */
-.add-hint{font-size:.76rem;color:var(--faint);font-weight:400;text-align:right}
-.add-form{display:flex;gap:10px}
-.add-form input{flex:1;min-width:0;background:rgba(0,0,0,.36);border:1px solid var(--stroke);
-  color:var(--ink);border-radius:11px;padding:12px 14px;font-size:.88rem;font-family:var(--mono);
-  transition:border-color .2s,box-shadow .2s}
-.add-form input::placeholder{color:#848c9b}
-.add-form input:focus{border-color:rgba(46,230,246,.6);box-shadow:0 0 0 3px rgba(46,230,246,.12);outline:none}
-.form-msg{min-height:1.15em;font-size:.8rem;color:var(--muted);margin:10px 2px 0}
+.chip{display:inline-flex;align-items:center;gap:6px;font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;
+  padding:2px 7px;border-radius:999px;border:1px solid var(--line2);color:var(--mut)}
+.chip.on{color:var(--acc);border-color:color-mix(in srgb,var(--acc) 45%,transparent);background:color-mix(in srgb,var(--acc) 12%,transparent)}
+.chip.ok{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 40%,transparent)}
+.chip.warn{color:var(--warn);border-color:color-mix(in srgb,var(--warn) 40%,transparent)}
+.chip.bad{color:var(--bad);border-color:color-mix(in srgb,var(--bad) 40%,transparent)}
+.chip .dot{width:6px;height:6px;border-radius:50%;background:currentColor}
 
-/* traffic */
-.live{display:inline-flex;align-items:center;gap:7px;font-size:.74rem;color:var(--faint);font-family:var(--mono)}
-.live .dot{width:7px;height:7px;background:var(--emerald);animation:pulse 2.2s ease-out infinite}
-.term{font-family:var(--mono);font-size:.785rem;line-height:1.85;background:rgba(0,0,0,.46);
-  border:1px solid var(--stroke);border-radius:12px;padding:12px 14px;max-height:320px;overflow:auto}
-.term-empty{color:var(--faint);padding:10px 2px}
-.logrow{display:grid;grid-template-columns:auto auto auto 1fr auto auto;gap:10px;align-items:baseline;white-space:nowrap}
-.logrow.life{grid-template-columns:auto auto 1fr}
-.logrow .t{color:var(--faint)}
-.method{color:#8b93a1;font-size:.72rem;font-weight:500}
-.path{color:#c9d1dd;overflow:hidden;text-overflow:ellipsis}
-.path.dim{color:var(--muted)}
-.badge{font-size:.7rem;font-weight:700;padding:2px 7px;border-radius:6px;letter-spacing:.02em;text-align:center}
-.badge.ok{color:#04231a;background:var(--emerald)}
-.badge.warn{color:#3a2600;background:var(--amber)}
-.badge.err{color:#3a0710;background:var(--ruby)}
-.badge.info{color:var(--muted);background:rgba(255,255,255,.08)}
-.keytag{color:var(--cyan);font-size:.74rem}
-.ms{color:var(--faint);font-size:.74rem}
+.bar{height:5px;border-radius:999px;background:#ffffff12;overflow:hidden}
+.bar i{display:block;height:100%;border-radius:inherit;background:var(--ok);transition:width .5s cubic-bezier(.2,.8,.3,1)}
+.bar i.warn{background:var(--warn)} .bar i.bad{background:var(--bad)}
 
-/* footer + toast */
-.foot{display:flex;align-items:center;justify-content:center;gap:8px;padding:10px 0 0;
-  font-size:.74rem;color:var(--faint);font-family:var(--mono)}
-.foot-sep{opacity:.5}
-.toast{position:fixed;left:50%;bottom:24px;transform:translate(-50%,22px);opacity:0;pointer-events:none;
-  background:rgba(16,18,22,.94);border:1px solid var(--stroke-strong);backdrop-filter:blur(14px);
-  padding:11px 18px;border-radius:12px;font-size:.85rem;max-width:90vw;z-index:50;
-  transition:opacity .25s,transform .25s;box-shadow:0 24px 50px -24px rgba(0,0,0,.9)}
+.keyrow{display:flex;align-items:center;gap:10px;padding:13px 15px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.keyrow:last-child{border-bottom:0}
+.keyrow .kname{font-family:var(--mono);font-size:12.5px;min-width:140px}
+.keyrow .ktrack{flex:1;min-width:120px}
+.keyrow .acts{display:flex;gap:6px;flex-wrap:wrap}
+.kdetail{padding:0 15px 14px;border-bottom:1px solid var(--line);background:var(--well)}
+.kdetail:last-child{border-bottom:0}
+.kdetail .dgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px;padding-top:6px}
+.kdetail .dgrid > div{font-size:12px;color:var(--mut)}
+.kdetail .dgrid b{display:block;color:var(--ink);font-family:var(--mono);font-size:12px;margin-top:2px;font-weight:500}
+
+.chk{display:flex;align-items:center;gap:11px;padding:12px 15px;border-bottom:1px solid var(--line)}
+.chk:last-child{border-bottom:0}
+.chk .g{width:20px;height:20px;border-radius:6px;display:grid;place-items:center;font-size:12px;font-weight:800;flex:none}
+.chk .g.ok{background:color-mix(in srgb,var(--ok) 16%,transparent);color:var(--ok)}
+.chk .g.warn{background:color-mix(in srgb,var(--warn) 16%,transparent);color:var(--warn)}
+.chk .g.fail{background:color-mix(in srgb,var(--bad) 16%,transparent);color:var(--bad)}
+.chk .dl{color:var(--dim);font-size:12px}
+.chk .sp{flex:1}
+
+.agent{display:flex;align-items:center;gap:11px;padding:12px 15px;border-bottom:1px solid var(--line)}
+.agent:last-child{border-bottom:0}
+.agent .an{font-weight:600}
+.agent .ai{font-size:11px;color:var(--dim)}
+
+.term{font-family:var(--mono);font-size:12px;line-height:1.85;background:#000;border:1px solid var(--line);border-radius:var(--r);
+  padding:12px 14px;max-height:60vh;overflow:auto}
+.lrow{display:grid;grid-template-columns:64px 46px 56px 1fr auto;gap:10px;align-items:baseline;white-space:nowrap}
+.lrow.life{grid-template-columns:64px 46px 1fr}
+.lrow .t{color:var(--dim)}
+.lrow .pt{color:#c9d1dd;overflow:hidden;text-overflow:ellipsis}
+.badge{font:10px/1 var(--mono);font-weight:600;padding:3px 0;border-radius:4px;text-align:center}
+.badge.ok{background:color-mix(in srgb,var(--ok) 20%,transparent);color:var(--ok)}
+.badge.warn{background:color-mix(in srgb,var(--warn) 20%,transparent);color:var(--warn)}
+.badge.bad{background:color-mix(in srgb,var(--bad) 20%,transparent);color:var(--bad)}
+.badge.info{background:#ffffff10;color:var(--mut)}
+.filter{display:flex;gap:6px;flex-wrap:wrap}
+.fbtn{border:1px solid var(--line2);background:#ffffff06;color:var(--mut);border-radius:999px;padding:5px 11px;font-size:11px;font-weight:600}
+.fbtn.on{color:var(--ink);border-color:var(--acc);background:color-mix(in srgb,var(--acc) 12%,transparent)}
+
+.skel{background:linear-gradient(90deg,#14171b,#1b1f24,#14171b);background-size:200% 100%;animation:sk 1.2s ease-in-out infinite;border-radius:6px;height:14px}
+@keyframes sk{0%{background-position:200% 0}100%{background-position:-200% 0}}
+.empty{text-align:center;padding:40px 16px;color:var(--mut)}
+.empty h3{margin:0 0 6px;color:var(--ink);font-size:15px}
+@keyframes spin{to{transform:rotate(360deg)}}
+.spin{width:13px;height:13px;border:2px solid #ffffff30;border-top-color:currentColor;border-radius:50%;display:inline-block;animation:spin .7s linear infinite}
+
+/* modal + toast */
+.modal{position:fixed;inset:0;z-index:50;display:flex;align-items:center;justify-content:center;padding:18px;background:#000000aa;backdrop-filter:blur(3px)}
+.modal[hidden]{display:none}
+.sheet{width:100%;max-width:420px;background:var(--panel);border:1px solid var(--line2);border-radius:12px;padding:18px;box-shadow:0 30px 80px -30px #000}
+.sheet h3{margin:0 0 6px;font-size:15px}
+.sheet p{margin:0 0 12px;color:var(--mut);font-size:12.5px}
+.inp{width:100%;background:var(--well);border:1px solid var(--line2);border-radius:8px;padding:11px 12px;font-family:var(--mono);font-size:12.5px;margin-bottom:10px}
+.inp:focus{outline:none;border-color:var(--acc)}
+.req{display:block;font-size:11px;color:var(--dim);margin-bottom:10px}
+.req b{color:var(--bad);font-family:var(--mono)}
+.dlg-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:6px}
+.toast{position:fixed;left:50%;bottom:22px;transform:translate(-50%,16px);opacity:0;pointer-events:none;z-index:60;
+  background:#14171b;border:1px solid var(--line2);border-radius:10px;padding:10px 16px;font-size:12.5px;max-width:90vw;transition:opacity .18s,transform .18s}
 .toast.show{opacity:1;transform:translate(-50%,0)}
-.toast.err{border-color:rgba(251,113,133,.5);color:#ffe1e6}
-.toast.ok{border-color:rgba(52,211,153,.5);color:#d7ffee}
-
-@media(max-width:640px){
-  .wrap{padding:16px 14px 52px}
-  .logo{font-size:1.42rem}
-  .mark{width:34px;height:34px}
-  .ver{display:none}
-  .stats{gap:9px}
-  .stat{padding:13px 12px 12px}
-  .stat-label{font-size:.7rem;letter-spacing:.06em}
-  .stat-value{margin:7px 0 2px}
-  .stat-note{display:none}
-  .panel,.wallet{padding:16px}
-  .proxy-body{gap:18px}
-  .power{width:96px;height:96px}
-  .power svg{width:32px;height:32px}
-  .wallet-grid{grid-template-columns:1fr}
-  .add-hint{display:none}
-  .add-form{flex-direction:column}
-  .add-form .btn{padding:12px}
-  .logrow{gap:8px;font-size:.74rem}
-  .logrow .keytag{display:none}
-  .term{max-height:260px}
-}
-@media(prefers-reduced-motion:reduce){
-  *,*::before,*::after{animation-duration:.001ms!important;animation-iteration-count:1!important;transition-duration:.001ms!important}
-}
+.toast.err{border-color:color-mix(in srgb,var(--bad) 50%,transparent);color:#ffd9df}
+.toast.ok{border-color:color-mix(in srgb,var(--ok) 50%,transparent);color:#c8ffe8}
+@media(max-width:820px){ .toast{bottom:74px} }
+@media(prefers-reduced-motion:reduce){ *{animation-duration:.001ms!important;transition-duration:.001ms!important} }
 </style>
 </head>
 <body>
-<div class="aurora" aria-hidden="true"></div>
-<div class="wrap">
-  <header class="top">
-    <div class="brand">
-      <span class="mark" aria-hidden="true">
-        <svg viewBox="0 0 24 24" fill="none" stroke="url(#kg)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-          <defs><linearGradient id="kg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#2ee6f6"/></linearGradient></defs>
-          <path d="M7 4v16"/><path d="M18 4l-8 8 8 8"/>
-        </svg>
-      </span>
-      <span class="logo">KeyFlow</span>
-    </div>
-    <div class="top-right">
-      <div class="pill" id="proxyPill"><span class="dot" id="proxyDot"></span><span id="proxyState">Connecting…</span></div>
-      <span class="ver" id="ver">v2.1.0</span>
-    </div>
-  </header>
-
-  <section class="stats" aria-label="Overview">
-    <article class="stat">
-      <span class="stat-label">Uptime</span>
-      <strong class="stat-value" id="statUptime">—</strong>
-      <span class="stat-note" id="statUptimeNote">engine idle</span>
-    </article>
-    <article class="stat">
-      <span class="stat-label">Requests</span>
-      <strong class="stat-value" id="statReqs" data-count="0">0</strong>
-      <span class="stat-note">proxied since launch</span>
-    </article>
-    <article class="stat">
-      <span class="stat-label">Rotations</span>
-      <strong class="stat-value" id="statRots" data-count="0">0</strong>
-      <span class="stat-note">automatic failover</span>
-    </article>
-  </section>
-
-  <section class="panel proxy" id="proxyPanel" aria-labelledby="proxyTitle">
-    <div class="panel-head">
-      <h2 id="proxyTitle">Proxy Control</h2>
-      <span class="chip" id="proxyChip">Offline</span>
-    </div>
-    <div class="proxy-body">
-      <button class="power" id="powerBtn" type="button" aria-label="Start proxy">
-        <span class="power-ring" aria-hidden="true"></span>
-        <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M12 3v9"/><path d="M6.3 6.3a8 8 0 1 0 11.4 0"/>
-        </svg>
-      </button>
-      <div class="proxy-meta">
-        <div class="keyline"><span class="meta-label">Active key</span><span class="mono keyval" id="activeKey">—</span></div>
-        <div class="keyline"><span class="meta-label">Listening on</span><span class="mono" id="listenOn">127.0.0.1:8080</span></div>
-        <p class="hint" id="proxyHint">Start the engine to auto-rotate across your wallet.</p>
-      </div>
-    </div>
-  </section>
-
-  <section class="wallet" aria-labelledby="walletTitle">
-    <div class="section-head">
-      <h2 id="walletTitle">Wallet</h2>
-      <span class="count" id="walletCount">0 keys</span>
-    </div>
-    <div class="wallet-grid" id="walletGrid"></div>
-    <div class="empty" id="walletEmpty" hidden>No keys yet — paste one below to start.</div>
-  </section>
-
-  <section class="panel add" aria-labelledby="addTitle">
-    <div class="panel-head">
-      <h2 id="addTitle">Add a key</h2>
-      <span class="add-hint">stored locally · never leaves this machine</span>
-    </div>
-    <form class="add-form" id="addForm" autocomplete="off">
-      <input id="addInput" type="password" placeholder="thk_live_…" spellcheck="false" autocapitalize="off" aria-label="New KeyFlow key">
-      <button class="btn primary" type="submit" id="addBtn">Add key</button>
-    </form>
-    <p class="form-msg" id="addMsg" role="status"></p>
-  </section>
-
-  <section class="panel traffic" aria-labelledby="trafficTitle">
-    <div class="panel-head">
-      <h2 id="trafficTitle">Live traffic</h2>
-      <span class="live"><span class="dot"></span>last 10 requests</span>
-    </div>
-    <div class="term" id="term" role="log" aria-live="polite"></div>
-  </section>
-
-  <footer class="foot"><span>KeyFlow v2.1.0</span><span class="foot-sep">·</span><span>localhost only</span></footer>
+<header class="top">
+  <div class="brand">
+    <svg viewBox="0 0 24 24" fill="none" stroke="#7c8cff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 4v16"/><path d="M18 4l-8 8 8 8"/></svg>
+    KeyFlow
+  </div>
+  <div class="topright">
+    <span class="pill" id="pill"><span class="dot"></span><span id="pilltxt">connecting…</span></span>
+    <span class="ver" id="ver">v2.2.0</span>
+  </div>
+</header>
+<div class="app">
+  <nav class="rail" id="rail"></nav>
+  <main class="view" id="view"></main>
 </div>
-<div class="toast" id="toast" role="status" aria-live="polite"></div>
+<nav class="tabs" id="tabs"></nav>
+<div class="modal" id="modal" hidden></div>
+<div class="toast" id="toast"></div>
 <script>
 (function(){
   'use strict';
   var $ = function(id){ return document.getElementById(id); };
+  var esc = function(v){ return String(v==null?'':v).replace(/[&<>"]/g, function(c){ return c==='&'?'&amp;':c==='<'?'&lt;':c==='>'?'&gt;':'&quot;'; }); };
   var fmt = new Intl.NumberFormat('en-US');
-  var last = { running: false, primed: false };
-  var pollTimer = null;
+  var S = { view:'overview', state:null, keys:[], logs:[], logFilter:'all', agents:null, doctor:null, settings:null, detail:{} };
+  var NAV = [
+    ['overview','Overview'],['keys','Keys'],['proxy','Proxy'],['agents','Agents'],
+    ['doctor','Doctor'],['traffic','Traffic'],['settings','Settings']
+  ];
+  var TABS = [['overview','Overview'],['keys','Keys'],['proxy','Proxy'],['traffic','Traffic'],['more','More']];
 
-  function esc(v){
-    return String(v == null ? '' : v).replace(/[&<>"]/g, function(c){
-      return c === '&' ? '&amp;' : c === '<' ? '&lt;' : c === '>' ? '&gt;' : '&quot;';
+  function ic(n){
+    var p = {
+      overview:'<rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/>',
+      keys:'<circle cx="8" cy="14" r="4"/><path d="M11 11l8-8M17 3h4v4"/>',
+      proxy:'<path d="M4 8h12l-3-3M20 16H8l3 3"/>',
+      agents:'<path d="M9 3v6M15 3v6M7 9h10v3a5 5 0 0 1-10 0zM12 17v4"/>',
+      doctor:'<path d="M3 12h4l2-6 3 12 3-8 2 2h4"/>',
+      traffic:'<path d="M4 6h16M4 12h16M4 18h10"/>',
+      settings:'<circle cx="12" cy="12" r="3"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3"/>',
+      more:'<circle cx="5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="19" cy="12" r="1.7"/>',
+      plus:'<path d="M12 5v14M5 12h14"/>', power:'<path d="M12 3v9"/><path d="M6.3 6.3a8 8 0 1 0 11.4 0"/>',
+      refresh:'<path d="M21 12a9 9 0 1 1-3-6.7M21 4v5h-5"/>', trash:'<path d="M4 7h16M9 7V5h6v2M6 7l1 13h10l1-13"/>',
+      play:'<path d="M7 4l12 8-12 8z"/>'
+    };
+    return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">'+(p[n]||'')+'</svg>';
+  }
+  function api(path, opts){ return fetch(path, opts).then(function(r){ return r.json().catch(function(){return{};}).then(function(j){ if(!r.ok){ var e=new Error(j.error||('HTTP '+r.status)); e.data=j; e.status=r.status; throw e; } return j; }); }); }
+  function toast(msg, kind){ var el=$('toast'); el.textContent=msg; el.className='toast show'+(kind?' '+kind:''); clearTimeout(el._t); el._t=setTimeout(function(){ el.className='toast'; }, 3200); }
+  function dur(s){ if(s==null) return '—'; s=Math.floor(s); var h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60; if(h) return h+'h '+m+'m'; if(m) return m+'m '+x+'s'; return x+'s'; }
+  function pctTone(p){ return p==null?'':p>=50?'':p>=20?' warn':' bad'; }
+
+  function paintNav(){
+    $('rail').innerHTML = NAV.map(function(n){ return '<button data-nav="'+n[0]+'" class="'+(S.view===n[0]?'on':'')+'">'+ic(n[0])+'<span>'+n[1]+'</span></button>'; }).join('');
+    var moreOn = ['agents','doctor','settings'].indexOf(S.view)>=0;
+    $('tabs').innerHTML = TABS.map(function(t){
+      var on = t[0]==='more' ? moreOn : S.view===t[0];
+      return '<button data-nav="'+(t[0]==='more'?'more':t[0])+'" class="'+(on?'on':'')+'">'+ic(t[0]==='more'?'more':t[0])+'<span>'+t[1]+'</span></button>';
+    }).join('');
+  }
+  function go(v){ if(v==='more') return openMore(); S.view=v; paintNav(); render(); }
+
+  function render(){
+    var v=$('view');
+    if(S.view==='overview') v.innerHTML=viewOverview();
+    else if(S.view==='keys') v.innerHTML=viewKeys();
+    else if(S.view==='proxy') v.innerHTML=viewProxy();
+    else if(S.view==='agents') v.innerHTML=viewAgents();
+    else if(S.view==='doctor') v.innerHTML=viewDoctor();
+    else if(S.view==='traffic') v.innerHTML=viewTraffic();
+    else if(S.view==='settings') v.innerHTML=viewSettings();
+    requestAnimationFrame(function(){ v.querySelectorAll('.bar > i[data-w]').forEach(function(i){ i.style.width=i.getAttribute('data-w')+'%'; }); });
+  }
+
+  function state(){ return S.state || { proxy:{running:false,requests:0,rotations:0,uptime:null,host:'127.0.0.1',port:8080}, active:null, wallet:{total:0,healthy:0,exhausted:0,avg_left:0} }; }
+
+  function viewOverview(){
+    var st=state(), p=st.proxy;
+    var last=S.logs.slice(-4);
+    return '<div class="page">'
+      +'<div class="grid">'
+        +'<div class="card stat"><b>'+fmt.format(p.requests||0)+'</b><span>Requests</span></div>'
+        +'<div class="card stat"><b>'+fmt.format(p.rotations||0)+'</b><span>Rotations</span></div>'
+        +'<div class="card stat"><b>'+(p.running?dur(p.uptime):'—')+'</b><span>Uptime</span></div>'
+      +'</div>'
+      +'<div class="card pad0">'
+        +'<div class="row" style="padding:15px">'
+          +'<button class="btn '+(p.running?'danger':'pri')+'" data-act="'+(p.running?'proxy-stop':'proxy-start')+'">'+ic('power')+(p.running?'Stop proxy':'Start proxy')+'</button>'
+          +'<button class="btn ghost" data-act="proxy-restart" title="restart the engine">'+ic('refresh')+'</button>'
+          +'<span class="mut" style="font-size:12px">'+(p.running?'listening on '+esc(p.host+':'+p.port):'stopped')+'</span>'
+          +'<span class="sp"></span>'
+          +'<span class="mut" style="font-size:12px">active <span class="mono" style="color:var(--acc)">'+esc(st.active?st.active.masked:'—')+'</span></span>'
+        +'</div>'
+        +'<div style="padding:0 15px 15px"><div class="bar"><i class="'+pctTone(st.wallet.avg_left).trim()+'" data-w="'+(st.wallet.avg_left||0)+'"></i></div>'
+        +'<div class="dim" style="font-size:11px;margin-top:6px">'+st.wallet.healthy+' healthy · '+st.wallet.exhausted+' exhausted · '+st.wallet.avg_left+'% quota remaining</div></div>'
+      +'</div>'
+      +'<div class="card pad0">'
+        +'<div class="row" style="padding:13px 15px;border-bottom:1px solid var(--line)"><b style="font-size:13px">Recent requests</b><span class="sp"></span><button class="btn sm ghost" data-nav="traffic">all traffic</button></div>'
+        +(last.length? last.map(logRow).join('') : '<div class="empty dim" style="padding:24px">No requests yet.</div>')
+      +'</div>'
+    +'</div>';
+  }
+
+  function viewKeys(){
+    var head='<div class="phead"><h2>Keys</h2><span class="sub">'+S.keys.length+' in the wallet</span><span class="sp"></span>'
+      +'<button class="btn sm" data-act="import">'+ic('plus')+'Import</button>'
+      +'<button class="btn sm" data-act="export">Export</button>'
+      +'<button class="btn sm" data-act="verify">Verify</button>'
+      +'<button class="btn sm" data-act="clean">Clean</button>'
+      +'<button class="btn sm pri" data-act="add-key">'+ic('plus')+'Add key</button></div>';
+    if(!S.keys.length) return '<div class="page">'+head+'<div class="card empty"><h3>No keys yet</h3><div>Add a key to start the wallet.</div><div style="margin-top:14px"><button class="btn pri" data-act="add-key">'+ic('plus')+'Add key</button></div></div></div>';
+    var body=S.keys.map(function(k){
+      var tone=pctTone(k.left_pct).trim();
+      var chips='';
+      if(k.active) chips+='<span class="chip on"><span class="dot"></span>Active</span>';
+      if(k.exhausted) chips+='<span class="chip bad">Exhausted</span>';
+      else if(k.active) chips+='';
+      else chips+='<span class="chip ok">Healthy</span>';
+      var open=S.detail[k.id];
+      return '<div class="keyrow">'
+        +'<span class="kname">'+esc(k.masked)+'</span>'+chips
+        +'<span class="ktrack"><span class="bar"><i class="'+tone+'" data-w="'+(k.left_pct==null?0:k.left_pct)+'"></i></span>'
+        +'<span class="dim" style="font-size:11px;display:block;margin-top:5px">'+(k.left_pct==null?'quota unknown':k.left_pct+'% left')+(k.reset_in_days!=null?' · resets in '+k.reset_in_days+'d':'')+(k.label?' · '+esc(k.label):'')+'</span></span>'
+        +'<span class="acts">'
+          +(k.active?'':'<button class="btn sm pri" data-act="key-use" data-id="'+esc(k.id)+'">Set active</button>')
+          +'<button class="btn sm" data-act="key-refresh" data-id="'+esc(k.id)+'">Refresh</button>'
+          +'<button class="btn sm" data-act="key-rename" data-id="'+esc(k.id)+'">Rename</button>'
+          +'<button class="btn sm" data-act="key-rotate" data-id="'+esc(k.id)+'">Rotate</button>'
+          +'<button class="btn sm" data-act="key-check" data-id="'+esc(k.id)+'">Check</button>'
+          +'<button class="btn sm" data-act="key-detail" data-id="'+esc(k.id)+'">'+(open?'Hide':'Models')+'</button>'
+          +'<button class="btn sm danger" data-act="key-remove" data-id="'+esc(k.id)+'" aria-label="Delete">'+ic('trash')+'</button>'
+        +'</span>'
+      +'</div>'
+      +(open? keyDetail(k.id, open) : '');
+    }).join('');
+    return '<div class="page">'+head+'<div class="card pad0">'+body+'</div></div>';
+  }
+  function keyDetail(id, d){
+    if(d.loading) return '<div class="kdetail"><div class="skel" style="width:220px"></div></div>';
+    if(d.error) return '<div class="kdetail dim">'+esc(d.error)+'</div>';
+    return '<div class="kdetail"><div class="dgrid">'
+      +'<div>Models<b>'+(d.total==null?'—':d.total)+'</b></div>'
+      +'<div>Free routes<b>'+(d.free==null?'—':d.free)+'</b></div>'
+      +'<div>Plan<b>'+esc(d.plan||'—')+'</b></div>'
+      +'<div>Used<b>'+(d.used_pct==null?'—':d.used_pct+'%')+'</b></div>'
+      +'<div>Resets<b>'+esc(d.resets?String(d.resets).slice(0,10):'—')+'</b></div>'
+      +'</div></div>';
+  }
+
+  function viewProxy(){
+    var st=state(), p=st.proxy;
+    var agents=(S.agents||[]).filter(function(a){return a.detected;});
+    return '<div class="page">'
+      +'<div class="phead"><h2>Proxy</h2><span class="sub">local auto-rotator</span></div>'
+      +'<div class="card pad0">'
+        +'<div class="row" style="padding:15px">'
+          +'<span class="chip '+(p.running?'ok':'bad')+'"><span class="dot"></span>'+(p.running?'Running':'Stopped')+'</span>'
+          +'<span class="mono mut">'+esc(p.host+':'+p.port)+'</span>'
+          +'<span class="sp"></span>'
+          +'<button class="btn '+(p.running?'danger':'pri')+'" data-act="'+(p.running?'proxy-stop':'proxy-start')+'">'+ic('power')+(p.running?'Stop':'Start')+'</button>'
+          +'<button class="btn" data-act="proxy-restart">'+ic('refresh')+'Restart</button>'
+        +'</div>'
+        +'<div class="row" style="padding:0 15px 15px;color:var(--mut);font-size:12px">'
+          +'<span>'+fmt.format(p.requests||0)+' requests · '+fmt.format(p.rotations||0)+' rotations'+(p.running?' · up '+dur(p.uptime):'')+'</span>'
+          +'<span class="sp"></span><span>active <span class="mono" style="color:var(--acc)">'+esc(st.active?st.active.masked:'—')+'</span></span>'
+        +'</div>'
+      +'</div>'
+      +'<div class="card pad0"><div class="row" style="padding:13px 15px;border-bottom:1px solid var(--line)"><b style="font-size:13px">Pointed at</b><span class="sp"></span><button class="btn sm" data-act="setup">Run setup</button></div>'
+        +(agents.length? agents.map(function(a){ return '<div class="agent"><span class="an">'+esc(a.id)+'</span><span class="chip '+(a.linked?'ok':'')+'">'+(a.linked?'linked':'not linked')+'</span><span class="sp"></span><button class="btn sm" data-act="agent-link" data-id="'+esc(a.id)+'">Connect</button></div>'; }).join('')
+          : '<div class="empty dim" style="padding:26px">No agents detected on this machine.</div>')
+      +'</div>'
+      +'<div class="card pad0"><div class="row" style="padding:13px 15px;border-bottom:1px solid var(--line)"><b style="font-size:13px">Watch</b><span class="sp"></span><span class="dim" style="font-size:11px">auto-refresh</span></div>'
+        +'<div class="term" id="watchterm">'+((S.logs.length?S.logs.slice(-8).map(logRow).join(''):'<span class="dim">waiting for a request…</span>'))+'</div></div>'
+    +'</div>';
+  }
+
+  function viewAgents(){
+    var list=S.agents;
+    if(!list) return '<div class="page"><div class="phead"><h2>Agents</h2></div><div class="card"><div class="skel" style="width:200px"></div></div></div>';
+    var detected=list.filter(function(a){return a.detected;});
+    return '<div class="page">'
+      +'<div class="phead"><h2>Agents</h2><span class="sub">'+detected.length+' detected · '+list.filter(function(a){return a.linked;}).length+' linked</span><span class="sp"></span><button class="btn" data-act="setup">'+ic('power')+'Run setup</button></div>'
+      +'<div class="card pad0">'
+        +list.map(function(a){
+          var state=a.linked?'<span class="chip ok">Linked</span>':a.detected?'<span class="chip">Installed</span>':'<span class="chip">Not found</span>';
+          return '<div class="agent"><div><div class="an">'+esc(a.label)+'</div><div class="ai">'+esc(a.id)+(a.byBin?' · on PATH':'')+(a.byPath?' · config found':'')+'</div></div><span class="sp"></span>'+state
+            +(a.detected&&!a.linked?'<button class="btn sm pri" data-act="agent-link" data-id="'+esc(a.id)+'">Connect</button>':'')
+          +'</div>';
+        }).join('')
+      +'</div>'
+    +'</div>';
+  }
+
+  function viewDoctor(){
+    var d=S.doctor;
+    if(!d) return '<div class="page"><div class="phead"><h2>Doctor</h2></div><div class="card"><div class="skel" style="width:200px"></div></div></div>';
+    return '<div class="page">'
+      +'<div class="phead"><h2>Doctor</h2><span class="sub">'+(d.ok?'the auto-rotator is healthy':'issues found')+'</span><span class="sp"></span><button class="btn" data-act="doctor-run">'+ic('refresh')+'Run again</button></div>'
+      +'<div class="card pad0">'
+        +d.checks.map(function(c){
+          var g=c.state==='ok'?'✓':c.state==='warn'?'!':'✕';
+          return '<div class="chk"><span class="g '+c.state+'">'+g+'</span><div><div>'+esc(c.label)+'</div><div class="dl">'+esc(c.detail)+'</div></div><span class="sp"></span>'
+            +(c.fixable?'<button class="btn sm pri" data-act="doctor-fix" data-id="'+esc(c.id)+'">Fix</button>':'')
+          +'</div>';
+        }).join('')
+      +'</div>'
+    +'</div>';
+  }
+
+  function viewTraffic(){
+    var f=S.logFilter;
+    var rows=S.logs.filter(function(l){ if(f==='all') return true; if(f==='2xx') return l.status>=200&&l.status<300; if(f==='429') return l.status===429; if(f==='err') return l.status>=400&&l.status!==429; return true; });
+    return '<div class="page">'
+      +'<div class="phead"><h2>Traffic</h2><span class="sp"></span><div class="filter">'
+        +['all','2xx','429','err'].map(function(x){ return '<button class="fbtn '+(f===x?'on':'')+'" data-act="filter" data-id="'+x+'">'+x+'</button>'; }).join('')
+      +'</div></div>'
+      +'<div class="card pad0"><div class="term" id="trafficterm">'+(rows.length?rows.slice(-120).map(logRow).join(''):'<span class="dim">No matching requests.</span>')+'</div></div>'
+    +'</div>';
+  }
+
+  function viewSettings(){
+    var s=S.settings||{};
+    var u=S.update||{};
+    return '<div class="page">'
+      +'<div class="phead"><h2>Settings</h2></div>'
+      +'<div class="card"><div class="row"><div><div style="font-weight:600">Version</div><div class="dim" style="font-size:12px">'+esc(s.version||'—')+(u.available?' · v'+esc(u.latest)+' available':'')+'</div></div><span class="sp"></span>'
+        +(u.available?'<button class="btn pri" data-act="update-apply">Update</button>':'<button class="btn" data-act="update-check">Check for updates</button>')
+      +'</div></div>'
+      +'<div class="card"><div style="font-weight:600;margin-bottom:8px">Connection</div><div class="mut" style="font-size:12px;line-height:2">'
+        +'<div>Gateway <span class="mono" style="float:right;color:var(--ink)">'+esc(s.gateway||'—')+'</span></div>'
+        +'<div>Data dir <span class="mono" style="float:right;color:var(--ink)">'+esc(s.dataDir||'—')+'</span></div>'
+        +'<div>Dashboard <span class="mono" style="float:right;color:var(--ink)">'+esc((s.web?s.web.host+':'+s.web.port:'—'))+'</span></div>'
+      +'</div></div>'
+      +'<div class="card"><div class="row"><div style="font-weight:600">Models</div><span class="sp"></span><button class="btn sm" data-act="models">List models</button></div>'
+        +(S.models? '<div class="mut mono" style="font-size:11.5px;margin-top:10px;max-height:180px;overflow:auto">'+esc(S.models.free.length+' free · '+S.models.paid.length+' paid')+'<br>'+S.models.free.map(esc).join('<br>')+'</div>' : '')
+      +'</div>'
+      +'<div class="card"><div class="row"><div style="font-weight:600">Audit</div><span class="sp"></span><button class="btn sm" data-act="audit">Scan disk</button></div>'
+        +(S.audit? auditHtml(S.audit) : '')
+      +'</div>'
+      +'<div class="card" style="border-color:color-mix(in srgb,var(--bad) 30%,transparent)"><div style="font-weight:600;color:var(--bad);margin-bottom:4px">Danger zone</div>'
+        +'<div class="row"><div class="dim" style="font-size:12px">Full purge stops your running agents, scrubs shell history and the opencode database, then refills.</div><span class="sp"></span><button class="btn danger" data-act="purgefull">Full purge</button></div>'
+      +'</div>'
+    +'</div>';
+  }
+  function auditHtml(a){
+    if(!a.files.length) return '<div class="dim" style="font-size:12px;margin-top:10px">No key material found on disk.</div>';
+    return '<div class="mut mono" style="font-size:11.5px;margin-top:10px;max-height:200px;overflow:auto">'+a.files.map(function(f){ return '<div>'+esc(f.file)+' <span style="color:'+(f.stale?'var(--bad)':'var(--dim)')+'">'+(f.stale?'stale':'ok')+'</span></div>'; }).join('')+'</div>';
+  }
+
+  function logRow(l){
+    if(l.kind==='lifecycle') return '<div class="lrow life"><span class="t">'+esc(l.time)+'</span><span class="badge info">··</span><span class="pt">'+esc(l.path||l.text||'')+'</span></div>';
+    var cls=l.status>=200&&l.status<300?'ok':l.status===429?'warn':'bad';
+    return '<div class="lrow"><span class="t">'+esc(l.time)+'</span><span class="badge '+cls+'">'+esc(l.status)+'</span><span class="dim mono">'+esc(l.method||'')+'</span>'
+      +'<span class="pt">'+esc(l.path||'')+'</span><span class="dim mono" style="font-size:11px">'+esc(l.key||'')+(l.ms!=null?' '+l.ms+'ms':'')+'</span></div>';
+  }
+
+  function openMore(){
+    openDialog({ title:'More', modalHtml:true, html:
+      '<div class="card pad0" style="margin-bottom:4px">'
+      +NAV.filter(function(n){return ['agents','doctor','settings'].indexOf(n[0])>=0;}).map(function(n){
+        return '<button class="agent" style="width:100%;background:transparent;border:0;border-bottom:1px solid var(--line);color:var(--ink);text-align:left" data-nav="'+n[0]+'"><span style="color:var(--mut)">'+ic(n[0])+'</span><span class="an">'+n[1]+'</span><span class="sp"></span></button>';
+      }).join('')+'</div>',
+      okLabel:null });
+  }
+
+  function openDialog(o){
+    var m=$('modal'); m.hidden=false;
+    var body = o.html ? o.html : (
+      (o.body?'<p>'+esc(o.body)+'</p>':'')
+      +(o.input?'<input id="dlgIn" class="inp" placeholder="'+esc(o.placeholder||'')+'" value="'+esc(o.value||'')+'">':'')
+      +(o.require?'<label class="req">type <b>'+esc(o.require)+'</b> to confirm</label>':'')
+      +(o.okLabel===null?'':'<div class="dlg-actions">'+(o.okLabel===undefined?'':'<button class="btn" data-dlg="cancel">Cancel</button>')+'<button class="btn '+(o.danger?'danger':'pri')+'" data-dlg="ok">'+esc(o.okLabel||'Confirm')+'</button></div>')
+    );
+    m.innerHTML='<div class="sheet"><h3>'+esc(o.title)+'</h3>'+body+'</div>';
+    if(o.input){ setTimeout(function(){ var i=$('dlgIn'); if(i) i.focus(); },30); }
+    m.onclick=function(e){
+      if(e.target===m){ m.hidden=true; return; }
+      var nav=e.target.closest && e.target.closest('[data-nav]');
+      if(nav){ m.hidden=true; go(nav.getAttribute('data-nav')); return; }
+      var b=e.target.closest && e.target.closest('[data-dlg]'); if(!b) return;
+      if(b.getAttribute('data-dlg')==='cancel'){ m.hidden=true; if(o.onCancel)o.onCancel(); return; }
+      var val=o.input?($('dlgIn').value||''):'';
+      if(o.require && val.trim()!==o.require){ toast('type "'+o.require+'" to confirm','err'); return; }
+      if(o.input && o.need && !val.trim()){ toast('a value is required','err'); return; }
+      m.hidden=true; if(o.onOk) o.onOk(val);
+    };
+  }
+
+  function handleAct(el){
+    var a=el.getAttribute('data-act'), id=el.getAttribute('data-id');
+    var busy=function(){ el.disabled=true; };
+    if(a==='proxy-start'||a==='proxy-stop'){ busy(); api('/api/'+(a==='proxy-start'?'proxy/start':'proxy/stop'),{method:'POST'}).then(function(){ toast(a==='proxy-start'?'Proxy started':'Proxy stopped','ok'); return refreshAll(); }).catch(function(e){ toast(e.message,'err'); }).then(function(){ el.disabled=false; }); }
+    else if(a==='proxy-restart'){ busy(); api('/api/proxy/restart',{method:'POST'}).then(function(){ toast('Engine restarted','ok'); return refreshAll(); }).catch(function(e){ toast(e.message,'err'); }).then(function(){ el.disabled=false; }); }
+    else if(a==='add-key'){ openDialog({ title:'Add a key', body:'The gateway is checked before it is added.', input:true, placeholder:'thk_live_…', need:true, okLabel:'Add key',
+      onOk:function(v){ toast('Checking the key…'); api('/api/keys/add',post({key:v})).then(function(){ toast('Key added','ok'); return refreshKeys(); }).catch(function(e){ toast(e.message,'err'); }); } }); }
+    else if(a==='import'){ var inp=document.createElement('input'); inp.type='file'; inp.accept='.json,application/json'; inp.onchange=function(){ var f=inp.files[0]; if(!f) return; var rd=new FileReader(); rd.onload=function(){ api('/api/keys/import',post({text:String(rd.result)})).then(function(r){ toast('Imported '+(r.added||0)+' key(s)','ok'); return refreshKeys(); }).catch(function(e){ toast(e.message,'err'); }); }; rd.readAsText(f); }; inp.click(); }
+    else if(a==='export'){ window.location='/api/backup/export'; }
+    else if(a==='verify'){ busy(); api('/api/keys/verify',{method:'POST'}).then(function(r){ toast(r.clean?'No stale keys on disk':(r.count+' stale location(s)'),r.clean?'ok':'err'); return loadLogs(); }).catch(function(e){ toast(e.message,'err'); }).then(function(){ el.disabled=false; }); }
+    else if(a==='clean'){ busy(); openDialog({ title:'Clean stale copies', body:'Removes old key material from disk. It never stops your agents and never touches the opencode database.', okLabel:'Clean', onOk:function(){ api('/api/keys/clean',{method:'POST'}).then(function(r){ toast(r.removed?('Cleaned '+r.removed+' location(s)'):'Nothing to clean','ok'); }).catch(function(e){ toast(e.message,'err'); }); } }); el.disabled=false; }
+    else if(a==='purgefull'){ openDialog({ title:'Full purge', body:'Stops your running agents, scrubs shell history and the opencode database, then refills. This can take a minute.', require:'purge', danger:true, okLabel:'Purge',
+      onOk:function(){ toast('Purging…'); api('/api/keys/purge',post({confirm:'purge'})).then(function(r){ toast(r.remaining?('Done — '+r.remaining+' remaining'):'Purged cleanly','ok'); }).catch(function(e){ toast(e.message,'err'); }); } }); }
+    else if(a==='key-use'){ busy(); api('/api/keys/use',post({id:id})).then(function(){ toast('Active key switched','ok'); return refreshKeys(); }).catch(function(e){ toast(e.message,'err'); }).then(function(){ el.disabled=false; }); }
+    else if(a==='key-remove'){ openDialog({ title:'Delete key', body:'Remove '+id+' from your wallet?', danger:true, okLabel:'Delete', onOk:function(){ api('/api/keys/remove',post({id:id})).then(function(){ toast('Key removed','ok'); return refreshKeys(); }).catch(function(e){ toast(e.message,'err'); }); } }); }
+    else if(a==='key-rename'){ openDialog({ title:'Rename key', input:true, placeholder:'label', okLabel:'Save', onOk:function(v){ api('/api/keys/rename',post({id:id,label:v})).then(function(){ toast('Renamed','ok'); return refreshKeys(); }).catch(function(e){ toast(e.message,'err'); }); } }); }
+    else if(a==='key-refresh'){ busy(); api('/api/keys/refresh',post({id:id})).then(function(){ toast('Quota refreshed','ok'); return refreshKeys(); }).catch(function(e){ toast(e.message,'err'); }).then(function(){ el.disabled=false; }); }
+    else if(a==='key-check'){ busy(); api('/api/keys/check',post({id:id})).then(function(r){ toast(r.valid?('Valid · '+(r.models||0)+' models, '+(r.free||0)+' free'):('Rejected ('+(r.code||r.status)+')'),r.valid?'ok':'err'); }).catch(function(e){ toast(e.message,'err'); }).then(function(){ el.disabled=false; }); }
+    else if(a==='key-rotate'){ openDialog({ title:'Rotate key', body:'Paste the new key. The old one is scrubbed from disk and history.', input:true, placeholder:'thk_live_…', need:true, danger:true, okLabel:'Rotate', onOk:function(v){ toast('Verifying…'); api('/api/keys/rotate',post({id:id,key:v})).then(function(){ toast('Key rotated','ok'); return refreshKeys(); }).catch(function(e){ toast(e.message,'err'); }); } }); }
+    else if(a==='key-detail'){ var d=S.detail[id]; if(d){ delete S.detail[id]; render(); return; } S.detail[id]={loading:true}; render(); api('/api/keys/detail?id='+encodeURIComponent(id)).then(function(r){ S.detail[id]=r; render(); }).catch(function(e){ S.detail[id]={error:e.message}; render(); }); }
+    else if(a==='agent-link'){ busy(); api('/api/agents/link',post({ids:[id]})).then(function(){ toast('Linked','ok'); return refreshAgents(); }).catch(function(e){ toast(e.message,'err'); }).then(function(){ el.disabled=false; }); }
+    else if(a==='setup'){ toast('Setting up…'); api('/api/setup',{method:'POST'}).then(function(r){ toast('Linked '+(r.linked||0)+' agent(s)','ok'); return refreshAgents(); }).catch(function(e){ toast(e.message,'err'); }); }
+    else if(a==='doctor-run'||a==='doctor-fix'){ busy(); var path=a==='doctor-run'?'/api/doctor':'/api/doctor/fix'; var opts=a==='doctor-run'?{method:'GET'}:post({id:id}); api(path,opts).then(function(r){ if(a==='doctor-fix'){ return api('/api/doctor').then(function(d){ S.doctor=d; render(); }); } S.doctor=r; render(); if(a==='doctor-fix') toast('Fix applied','ok'); }).catch(function(e){ toast(e.message,'err'); }).then(function(){ el.disabled=false; }); }
+    else if(a==='filter'){ S.logFilter=id; render(); }
+    else if(a==='audit'){ busy(); api('/api/audit').then(function(r){ S.audit=r; render(); }).catch(function(e){ toast(e.message,'err'); }).then(function(){ el.disabled=false; }); }
+    else if(a==='models'){ busy(); api('/api/models').then(function(r){ if(r.ok){ S.models=r; render(); } else toast(r.error||'unavailable','err'); }).catch(function(e){ toast(e.message,'err'); }).then(function(){ el.disabled=false; }); }
+    else if(a==='update-check'){ busy(); api('/api/update/check').then(function(r){ S.update=r; render(); toast(r.available?('v'+r.latest+' available'):'Up to date',r.available?'ok':null); }).catch(function(e){ toast(e.message,'err'); }).then(function(){ el.disabled=false; }); }
+    else if(a==='update-apply'){ openDialog({ title:'Update', body:'Download and run the installer? The dashboard restarts on the new version.', require:'','okLabel':'Update', onOk:function(){ api('/api/update/apply',post({confirm:true})).then(function(){ toast('Installer started','ok'); }).catch(function(e){ toast(e.message,'err'); }); } }); }
+  }
+
+  function post(body){ return { method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify(body) }; }
+
+  document.addEventListener('click', function(e){
+    var nav=e.target.closest && e.target.closest('[data-nav]'); if(nav && !e.target.closest('[data-act]')){ go(nav.getAttribute('data-nav')); return; }
+    var act=e.target.closest && e.target.closest('[data-act]'); if(act){ handleAct(act); }
+  });
+  document.addEventListener('keydown', function(e){ if(e.key==='Escape'){ $('modal').hidden=true; } });
+
+  function refreshState(){
+    return api('/api/state').then(function(r){ S.state=r; var p=r.proxy; var pill=$('pill'); pill.className='pill'+(p.running?' on':''); $('pilltxt').textContent=p.running?'Proxy active':'Proxy offline'; $('ver').textContent='v'+r.version; }).catch(function(){ $('pilltxt').textContent='offline'; });
+  }
+  function refreshKeys(){ return api('/api/keys').then(function(r){ S.keys=r.keys||[]; }); }
+  function loadLogs(){ return api('/api/logs?limit=200').then(function(r){ S.logs=r.logs||[]; }); }
+  function refreshAgents(){ return api('/api/agents').then(function(r){ S.agents=r.agents||[]; }); }
+  function refreshDoctor(){ return api('/api/doctor').then(function(r){ S.doctor=r; }); }
+  function refreshSettings(){ return api('/api/settings').then(function(r){ S.settings=r; }); }
+  function refreshAll(){ return Promise.all([refreshState(), refreshKeys(), loadLogs()]).then(function(){ render(); }); }
+
+  function tick(){
+    refreshState().then(function(){
+      if(S.view==='overview'||S.view==='traffic'||S.view==='proxy'){ return loadLogs().then(function(){ render(); }); }
     });
   }
-  function dur(sec){
-    if (sec == null || sec < 0) return '—';
-    sec = Math.floor(sec);
-    var h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
-    if (h) return h + 'h ' + m + 'm';
-    if (m) return m + 'm ' + s + 's';
-    return s + 's';
-  }
-  function toast(msg, kind){
-    var el = $('toast');
-    el.textContent = msg;
-    el.className = 'toast show' + (kind ? ' ' + kind : '');
-    clearTimeout(el._t);
-    el._t = setTimeout(function(){ el.className = 'toast'; }, 3400);
-  }
-  function api(path, opts){
-    return fetch(path, opts).then(function(r){
-      return r.json().catch(function(){ return {}; }).then(function(j){
-        if (!r.ok){ var e = new Error(j.error || ('Request failed (' + r.status + ')')); e.data = j; throw e; }
-        return j;
-      });
-    });
-  }
-  function countUp(el, target){
-    if (!el) return;
-    var from = Number(el.getAttribute('data-count') || 0);
-    var t0 = performance.now(), d = 720;
-    function step(now){
-      var k = Math.min(1, (now - t0) / d);
-      var e = 1 - Math.pow(1 - k, 3);
-      el.textContent = fmt.format(Math.round(from + (target - from) * e));
-      if (k < 1) requestAnimationFrame(step); else el.setAttribute('data-count', String(target));
-    }
-    requestAnimationFrame(step);
-  }
-  function renderStatus(s){
-    var on = !!(s.proxy && s.proxy.running);
-    last.running = on;
-    $('proxyPill').classList.toggle('on', on);
-    $('proxyState').textContent = on ? 'Proxy Active' : 'Proxy Offline';
-    var chip = $('proxyChip');
-    chip.textContent = on ? 'Running' : 'Offline';
-    chip.className = 'chip' + (on ? ' on' : '');
-    $('proxyPanel').classList.toggle('live', on);
-    var btn = $('powerBtn');
-    btn.classList.toggle('on', on);
-    btn.setAttribute('aria-label', on ? 'Stop proxy' : 'Start proxy');
-    $('statUptime').textContent = on ? dur(s.proxy.uptime) : '—';
-    $('statUptimeNote').textContent = on ? 'engine uptime' : 'engine idle';
-    var reqs = (s.proxy && s.proxy.requests) || 0;
-    var rots = (s.proxy && s.proxy.rotations) || 0;
-    if (!last.primed){ countUp($('statReqs'), reqs); countUp($('statRots'), rots); }
-    else {
-      $('statReqs').textContent = fmt.format(reqs);
-      $('statRots').textContent = fmt.format(rots);
-      $('statReqs').setAttribute('data-count', String(reqs));
-      $('statRots').setAttribute('data-count', String(rots));
-    }
-    $('activeKey').textContent = (s.active && s.active.masked) || '—';
-    var host = (s.proxy && s.proxy.host) || '127.0.0.1';
-    var port = (s.proxy && s.proxy.port) || 8080;
-    $('listenOn').textContent = host + ':' + port;
-    $('proxyHint').textContent = on
-      ? 'Auto-rotating across your wallet. Requests are served live.'
-      : 'Start the engine to auto-rotate across your wallet.';
-    $('ver').textContent = 'v' + s.version;
-    last.primed = true;
-  }
-  function resetLabel(k){
-    if (k.reset_in_days != null) return k.reset_in_days <= 0 ? 'reset due' : 'resets in ' + k.reset_in_days + 'd';
-    if (k.last_reset) return 'reset ' + k.last_reset.slice(0, 10);
-    return 'no reset data';
-  }
-  function trashSvg(){
-    return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16"/><path d="M9 7V5h6v2"/><path d="M6 7l1 13h10l1-13"/></svg>';
-  }
-  function keyCard(k){
-    var card = document.createElement('article');
-    card.className = 'keycard' + (k.active ? ' active' : '') + (k.exhausted ? ' exhausted' : '');
-    var left = k.left_pct;
-    var shown = left == null ? '—' : left + '%';
-    var tone = left == null ? '' : left >= 50 ? '' : left >= 20 ? ' warn' : ' bad';
-    var status = k.exhausted
-      ? '<span class="tag bad">Exhausted</span>'
-      : k.active
-        ? '<span class="tag live"><span class="dot"></span>Active</span>'
-        : '<span class="tag ok">Healthy</span>';
-    card.innerHTML =
-      '<div class="keycard-top"><span class="mono keyname">' + esc(k.masked) + '</span>' + status + '</div>' +
-      '<div class="quota"><strong class="quota-pct' + tone + '">' + esc(shown) + '</strong><span class="quota-unit">left</span></div>' +
-      '<div class="track"><span class="fill' + tone + '" data-w="' + (left == null ? 0 : left) + '"></span></div>' +
-      '<div class="keymeta"><span>' + esc(resetLabel(k)) + '</span><span class="mono">' + esc(k.id) + '</span></div>' +
-      '<div class="actions">' +
-        '<button class="btn ghost use" type="button" data-id="' + esc(k.id) + '"' + (k.active ? ' disabled' : '') + '>Set Active</button>' +
-        '<button class="btn danger del" type="button" data-id="' + esc(k.id) + '" aria-label="Delete key ' + esc(k.id) + '">' + trashSvg() + '</button>' +
-      '</div>';
-    return card;
-  }
-  function renderKeys(keys){
-    var grid = $('walletGrid');
-    grid.innerHTML = '';
-    (keys || []).forEach(function(k){ grid.appendChild(keyCard(k)); });
-    var n = (keys || []).length;
-    $('walletCount').textContent = n + (n === 1 ? ' key' : ' keys');
-    $('walletEmpty').hidden = n > 0;
-    grid.hidden = n === 0;
-    requestAnimationFrame(function(){
-      grid.querySelectorAll('.fill').forEach(function(f){ f.style.width = f.getAttribute('data-w') + '%'; });
-    });
-  }
-  function renderLogs(logs){
-    var term = $('term');
-    if (!logs || !logs.length){
-      term.innerHTML = '<div class="term-empty">Waiting for the first request…</div>';
-      return;
-    }
-    term.innerHTML = '';
-    logs.forEach(function(l){
-      var row = document.createElement('div');
-      var isLife = l.kind === 'lifecycle';
-      row.className = 'logrow' + (isLife ? ' life' : '');
-      if (isLife){
-        row.innerHTML = '<span class="t">' + esc(l.time) + '</span>' +
-          '<span class="badge info">·</span>' +
-          '<span class="path dim">' + esc(l.path || l.text || '') + '</span>';
-      } else {
-        var cls = l.status >= 200 && l.status < 300 ? 'ok' : l.status === 429 ? 'warn' : 'err';
-        var badge = l.status != null
-          ? '<span class="badge ' + cls + '">' + l.status + '</span>'
-          : '<span class="badge info">··</span>';
-        row.innerHTML = '<span class="t">' + esc(l.time) + '</span>' + badge +
-          '<span class="method">' + esc(l.method || '') + '</span>' +
-          '<span class="path">' + esc(l.path || '') + '</span>' +
-          '<span class="keytag">' + esc(l.key || '') + '</span>' +
-          '<span class="ms">' + (l.ms != null ? l.ms + 'ms' : '') + '</span>';
-      }
-      term.appendChild(row);
-    });
-    term.scrollTop = term.scrollHeight;
-  }
-  function refresh(){
-    return Promise.all([
-      api('/api/status').then(renderStatus).catch(function(){}),
-      api('/api/keys').then(function(d){ renderKeys(d.keys || []); }).catch(function(){}),
-      api('/api/logs').then(function(d){ renderLogs(d.logs || []); }).catch(function(){})
-    ]);
-  }
 
-  $('powerBtn').addEventListener('click', function(){
-    var btn = this;
-    var wasRunning = last.running;
-    btn.disabled = true;
-    api(wasRunning ? '/api/proxy/stop' : '/api/proxy/start', { method: 'POST' })
-      .then(function(){ toast(wasRunning ? 'Proxy stopped' : 'Proxy started', 'ok'); return refresh(); })
-      .catch(function(e){ toast(e.message, 'err'); })
-      .then(function(){ btn.disabled = false; });
-  });
-
-  $('addForm').addEventListener('submit', function(ev){
-    ev.preventDefault();
-    var input = $('addInput');
-    var key = input.value.trim();
-    if (!key){ toast('Paste a key first', 'err'); return; }
-    var b = $('addBtn');
-    b.disabled = true;
-    $('addMsg').textContent = 'Adding…';
-    api('/api/keys/add', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ key: key }) })
-      .then(function(){ input.value = ''; $('addMsg').textContent = 'Key added to your wallet.'; toast('Key added', 'ok'); return refresh(); })
-      .catch(function(e){ $('addMsg').textContent = ''; toast(e.message, 'err'); })
-      .then(function(){ b.disabled = false; });
-  });
-
-  $('walletGrid').addEventListener('click', function(ev){
-    var use = ev.target.closest('.use');
-    var del = ev.target.closest('.del');
-    if (use){
-      use.disabled = true;
-      api('/api/keys/use', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: use.getAttribute('data-id') }) })
-        .then(function(){ toast('Active key switched', 'ok'); return refresh(); })
-        .catch(function(e){ toast(e.message, 'err'); use.disabled = false; });
-    } else if (del){
-      var id = del.getAttribute('data-id');
-      if (!window.confirm('Remove key ' + id + ' from your wallet?')) return;
-      del.disabled = true;
-      api('/api/keys/remove', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: id }) })
-        .then(function(){ toast('Key removed', 'ok'); return refresh(); })
-        .catch(function(e){ toast(e.message, 'err'); del.disabled = false; });
-    }
-  });
-
-  document.addEventListener('visibilitychange', function(){
-    if (document.hidden){ clearInterval(pollTimer); pollTimer = null; }
-    else if (!pollTimer){ pollTimer = setInterval(refresh, 3000); refresh(); }
-  });
-
-  refresh();
-  pollTimer = setInterval(refresh, 3000);
+  async function boot(){
+    paintNav();
+    $('view').innerHTML='<div class="page"><div class="card"><div class="skel" style="width:240px;margin-bottom:10px"></div><div class="skel" style="width:160px"></div></div></div>';
+    await Promise.all([refreshState(), refreshKeys(), loadLogs(), refreshAgents(), refreshDoctor(), refreshSettings()]);
+    render();
+    setInterval(tick, 3000);
+  }
+  boot();
 })();
 </script>
 </body>
 </html>`;
 
-/** JSON reply with the headers a local, no-cache dashboard wants. */
+/** JSON reply with the headers a local, no-cache panel wants. */
 function webJson(res, code, obj) {
-  const body = JSON.stringify(obj);
   res.writeHead(code, {
     'content-type': 'application/json; charset=utf-8',
     'cache-control': 'no-store',
     'x-content-type-options': 'nosniff',
   });
-  res.end(body);
+  res.end(JSON.stringify(obj));
 }
 
 /** Read and parse a small JSON request body (1 MB cap). */
@@ -6133,7 +6108,7 @@ function webRunning() {
   return pid && alive(pid) ? pid : 0;
 }
 
-/** `thk_live_…ktFE` — the only form the dashboard ever sees. */
+/** `thk_live_…ktFE` — the only form the panel ever names a key by. */
 function webMask(k) {
   if (!k) return '—';
   const head = `${String(k).split('_').slice(0, 2).join('_')}_`;
@@ -6185,13 +6160,17 @@ function webParseLogLine(raw) {
   return { time, kind: 'lifecycle', method: null, path: rest, status: null, key: null, ms: null, text: line };
 }
 
-function webLogsPayload(limit = 10) {
+function webLogsPayload(limit = 200, status = '') {
   let text = '';
   try { text = fs.readFileSync(P.proxyLog, 'utf8'); } catch { return []; }
-  return text.split('\n').filter((l) => l.trim()).slice(-limit).map(webParseLogLine);
+  let rows = text.split('\n').filter((l) => l.trim()).slice(-limit).map(webParseLogLine);
+  if (status === '2xx') rows = rows.filter((l) => l.status >= 200 && l.status < 300);
+  else if (status === '429') rows = rows.filter((l) => l.status === 429);
+  else if (status === 'err') rows = rows.filter((l) => l.status >= 400 && l.status !== 429);
+  return rows;
 }
 
-async function webStatusPayload() {
+async function webStatePayload() {
   const pid = proxyRunning();
   const st = proxyState() || {};
   const stats = readProxyStats();
@@ -6201,20 +6180,19 @@ async function webStatusPayload() {
   const cur = currentKey();
   const live = proxyRunning() ? await proxyActiveId() : '';
   const active = entries.find((e) => e.key === cur || (live && (e.id === live || e.key.endsWith(live)))) || null;
+  const agents = await webAgentsPayload();
   return {
     version: VERSION,
+    gateway: GATEWAY,
     web: { host: WEB_HOST, port: currentWebPort() },
     proxy: {
-      running: !!pid,
-      pid: pid || null,
-      host: PROXY_HOST,
-      port: proxyListenPort(),
+      running: !!pid, pid: pid || null, host: PROXY_HOST, port: proxyListenPort(),
       uptime: pid && st.started ? Math.max(0, Math.round((Date.now() - st.started) / 1000)) : null,
-      requests: stats.totalRequests,
-      rotations: stats.totalRotations,
+      requests: stats.totalRequests, rotations: stats.totalRotations,
     },
     active: active ? { id: active.id, masked: webMask(active.key) } : null,
     wallet: { total: health.total, healthy: health.healthy, exhausted: health.exhausted, avg_left: avg },
+    agents: { detected: agents.filter((a) => a.detected).length, linked: agents.filter((a) => a.linked).length },
   };
 }
 
@@ -6240,64 +6218,258 @@ async function webKeysPayload() {
   });
 }
 
+async function webKeyDetail(id) {
+  const e = webFindEntry(webWalletEntries(), id) || (currentKey() ? { key: currentKey() } : null);
+  if (!e) return { ok: false, code: 404, error: 'Key not found.' };
+  const v = await verifyKey(e.key);
+  if (!v.ok) return { ok: false, code: 502, error: `the gateway rejected this key (${v.code || v.status})` };
+  const free = v.ids.filter((x) => x.endsWith(':free'));
+  const entry = readWallet().find((x) => x.key === e.key) || {};
+  return {
+    ok: true, total: v.count, free: free.length, paid: v.count - free.length,
+    plan: entry.last_used_pct != null ? null : null,
+    used_pct: Number.isFinite(Number(entry.last_used_pct)) ? Number(entry.last_used_pct) : null,
+    resets: entry.last_reset || null,
+  };
+}
+
+async function webAgentsPayload() {
+  const list = await agentList();
+  return list.map((a) => ({ id: a.id, label: a.label || a.id, detected: !!a.detected, linked: !!a.linked, byBin: !!a.byBin, byPath: !!a.byPath }));
+}
+
+async function webDoctorPayload() {
+  const cur = currentKey();
+  const pid = proxyRunning();
+  const pPort = proxyListenPort();
+  const hasOc = fs.existsSync(P.opencode);
+  let points = false;
+  if (hasOc) { try { points = fs.readFileSync(P.opencode, 'utf8').includes(`${PROXY_HOST}:${pPort}`); } catch { /* unreadable */ } }
+  const wallet = readWallet();
+  const health = walletHealth(wallet);
+  const stale = countStale(buildInventory(), cur);
+  const checks = [];
+  checks.push({ id: 'proxy', label: 'Proxy engine', state: pid ? 'ok' : 'fail', detail: pid ? `running · ${PROXY_HOST}:${pPort}` : 'stopped', fixable: !pid });
+  checks.push({ id: 'config', label: 'opencode config', state: !hasOc ? 'fail' : points ? 'ok' : 'warn', detail: !hasOc ? 'missing — run setup' : points ? 'pointed at the proxy' : 'talking to the gateway directly', fixable: !hasOc || !points });
+  const entry = cur ? wallet.find((x) => x.key === cur) : null;
+  checks.push({ id: 'active', label: 'Active key', state: cur ? 'ok' : 'fail', detail: !cur ? 'none installed' : entry && entryExhausted(entry) ? `${shortMask(cur)} · exhausted` : shortMask(cur), fixable: false });
+  checks.push({ id: 'wallet', label: 'Wallet depth', state: health.healthy > 0 ? 'ok' : 'warn', detail: `${health.healthy} healthy · ${health.exhausted} exhausted`, fixable: false });
+  checks.push({ id: 'leftovers', label: 'Leftovers', state: stale ? 'fail' : 'ok', detail: stale ? `${stale} stale location(s) on disk` : 'none on disk', fixable: !!stale });
+  return { ok: checks.every((c) => c.state === 'ok'), checks };
+}
+
+async function webModelsPayload(key) {
+  const k = key || currentKey();
+  if (!k) return { ok: false, code: 409, error: 'no key installed' };
+  const v = await verifyKey(k);
+  if (!v.ok) return { ok: false, code: 502, error: `the key was rejected (${v.code || v.status})` };
+  return { ok: true, free: v.ids.filter((x) => x.endsWith(':free')), paid: v.ids.filter((x) => !x.endsWith(':free')), total: v.count };
+}
+
+function webAuditPayload() {
+  const inv = buildInventory();
+  const expected = expectedKeys(currentKey());
+  const files = inv.files.map((f) => ({
+    file: f.file.replace(HOME, '~'),
+    keys: f.keys.map(webMask),
+    stale: f.keys.some((k) => !expected.has(k) && k.length >= MIN_KEY_LEN),
+  }));
+  return { files, db: !!inv.db };
+}
+
+function webSettingsPayload() {
+  return {
+    version: VERSION,
+    gateway: GATEWAY,
+    dataDir: path.join(HOME, '.keyflow').replace(HOME, '~'),
+    paths: { config: P.thConfig.replace(HOME, '~'), keys: P.keysFile.replace(HOME, '~'), log: P.proxyLog.replace(HOME, '~') },
+    web: { host: WEB_HOST, port: currentWebPort() },
+    proxy: { host: PROXY_HOST, port: PROXY_PORT },
+  };
+}
+
+/* ---- mutations ---- */
+
 async function webAddKey(raw) {
   const key = String(raw || '').trim();
-  if (!/^thk_[a-z]+_[A-Za-z0-9_-]{20,}$/.test(key)) {
-    return { ok: false, code: 400, error: 'That does not look like a KeyFlow key (thk_live_…).' };
-  }
-  if (readWallet().some((e) => e.key === key)) {
-    return { ok: false, code: 409, error: 'That key is already in your wallet.' };
-  }
+  if (!/^thk_[a-z]+_[A-Za-z0-9_-]{20,}$/.test(key)) return { ok: false, code: 400, error: 'That does not look like a KeyFlow key (thk_live_…).' };
+  if (readWallet().some((e) => e.key === key)) return { ok: false, code: 409, error: 'That key is already in your wallet.' };
+  let v;
+  try { v = await verifyKey(key); } catch { v = { ok: false, code: 'network' }; }
+  if (!(v.ok || v.status === 429)) return { ok: false, code: 502, error: `The gateway rejected that key (${v.code || v.status}).` };
   walletUpsert(key);
   if (!currentKey()) { try { setActiveKey(key); } catch { /* best effort */ } }
-  const entry = readWallet().find((e) => e.key === key) || null;
-  return { ok: true, entry: entry ? { id: entry.id, masked: webMask(entry.key) } : null };
+  return { ok: true };
 }
 
 async function webUseKey(id) {
-  const entries = webWalletEntries();
-  const e = webFindEntry(entries, id);
+  const e = webFindEntry(webWalletEntries(), id);
   if (!e) return { ok: false, code: 404, error: 'Key not found.' };
   setActiveKey(e.key);
-  if (proxyRunning()) {
-    const ok = await proxyUseKey(e.key);
-    if (ok) { try { writeProxyState({ active: e.id }); } catch { /* best effort */ } }
-  }
+  if (proxyRunning()) { const ok = await proxyUseKey(e.key); if (ok) { try { writeProxyState({ active: e.id }); } catch { /* best effort */ } } }
   return { ok: true, active: { id: e.id, masked: webMask(e.key) } };
 }
 
-function clearActiveKey() {
-  try {
-    const cfg = readJson(P.thConfig, {}) || {};
-    cfg.key = '';
-    writeAtomic(P.thConfig, () => `${JSON.stringify(cfg, null, 2)}\n`, false);
-  } catch { /* best effort */ }
-}
-
 async function webRemoveKey(id) {
-  const entries = webWalletEntries();
-  const e = webFindEntry(entries, id);
+  const e = webFindEntry(webWalletEntries(), id);
   if (!e) return { ok: false, code: 404, error: 'Key not found.' };
   const wasActive = currentKey() === e.key;
   const next = walletDrop(e.key);
   if (wasActive) {
     const fallback = next.find((x) => !entryExhausted(x)) || next[0] || null;
-    if (fallback) {
-      setActiveKey(fallback.key);
-      if (proxyRunning()) await proxyUseKey(fallback.key);
-    } else {
-      clearActiveKey();
-    }
+    if (fallback) { setActiveKey(fallback.key); if (proxyRunning()) await proxyUseKey(fallback.key); }
+    else { try { const cfg = readJson(P.thConfig, {}) || {}; cfg.key = ''; writeAtomic(P.thConfig, () => `${JSON.stringify(cfg, null, 2)}\n`, false); } catch { /* best effort */ } }
   }
-  return { ok: true, removed: e.id, remaining: next.length };
+  return { ok: true, remaining: next.length };
 }
 
-/** Start the proxy engine quietly for the dashboard (no TUI output). */
+function webRenameKey(id, label) {
+  const e = webFindEntry(webWalletEntries(), id);
+  if (!e) return { ok: false, code: 404, error: 'Key not found.' };
+  walletUpsert(e.key, { label: String(label || '').trim() || null });
+  return { ok: true };
+}
+
+async function webRefreshKey(id) {
+  const list = id === 'all' ? webWalletEntries() : [webFindEntry(webWalletEntries(), id)].filter(Boolean);
+  if (!list.length) return { ok: false, code: 404, error: 'Key not found.' };
+  let n = 0;
+  for (const e of list) {
+    const p = await gatewayProbe(e.key);
+    const used = Number(p.usedPct);
+    if (!p.ok && !Number.isFinite(used)) continue;
+    walletUpsert(e.key, { last_used_pct: Number.isFinite(used) ? used : e.last_used_pct, last_reset: p.resets || e.last_reset, last_checked: isoMin() });
+    n++;
+  }
+  return { ok: true, refreshed: n };
+}
+
+async function webCheckKey(id) {
+  const e = webFindEntry(webWalletEntries(), id);
+  if (!e) return { ok: false, code: 404, error: 'Key not found.' };
+  const v = await verifyKey(e.key);
+  if (!v.ok && v.status !== 429) return { ok: true, valid: false, status: v.status, code: v.code };
+  const free = (v.ids || []).filter((x) => x.endsWith(':free'));
+  return { ok: true, valid: true, exhausted: v.status === 429, models: v.count || 0, free: free.length };
+}
+
+async function webRotateKey(id, rawKey) {
+  const entries = webWalletEntries();
+  const e = webFindEntry(entries, id);
+  if (!e) return { ok: false, code: 404, error: 'Key not found.' };
+  const key = String(rawKey || '').trim();
+  if (!/^thk_[a-z]+_[A-Za-z0-9_-]{20,}$/.test(key)) return { ok: false, code: 400, error: 'That does not look like a KeyFlow key (thk_live_…).' };
+  if (entries.some((x) => x.key === key)) return { ok: false, code: 409, error: 'That key is already in your wallet.' };
+  let v;
+  try { v = await verifyKey(key); } catch { v = { ok: false, code: 'network' }; }
+  if (!(v.ok || v.status === 429)) return { ok: false, code: 502, error: `The gateway rejected the new key (${v.code || v.status}).` };
+  const old = e.key;
+  walletDrop(old);
+  walletUpsert(key, { id: e.id, label: e.label });
+  if (currentKey() === old) setActiveKey(key);
+  try {
+    scrubOnDisk({ inv: buildInventory({ sqlite: false }), keep: [...expectedKeys(currentKey())], forget: [old], refillKey: currentKey(), flags: { noSqlite: true }, quiet: true });
+  } catch { /* best effort */ }
+  return { ok: true };
+}
+
+function webImportKeys(text) {
+  let parsed;
+  try { parsed = JSON.parse(String(text || '')); } catch { return { ok: false, code: 400, error: 'not valid JSON' }; }
+  const arr = Array.isArray(parsed) ? parsed : (parsed && Array.isArray(parsed.keys) ? parsed.keys : null);
+  if (!arr || !arr.every((e) => e && typeof e.key === 'string' && e.key.startsWith('thk_live_'))) return { ok: false, code: 400, error: 'not a wallet backup' };
+  const have = new Set(readWallet().map((e) => e.key));
+  let added = 0;
+  for (const e of arr) { if (!have.has(e.key)) { walletUpsert(e.key); have.add(e.key); added++; } }
+  return { ok: true, added };
+}
+
+function webVerifyPayload() {
+  const cur = currentKey();
+  const inv = buildInventory();
+  const expected = expectedKeys(cur);
+  const loc = [];
+  for (const f of inv.files) for (const k of f.keys) if (!expected.has(k) && k.length >= MIN_KEY_LEN) loc.push({ where: f.file.replace(HOME, '~'), masked: webMask(k) });
+  if (inv.db) for (const k of inv.db.keys()) if (!expected.has(k) && k.length >= MIN_KEY_LEN) loc.push({ where: P.db.replace(HOME, '~'), masked: webMask(k) });
+  return { ok: true, clean: loc.length === 0, count: loc.length, locations: loc };
+}
+
+function webCleanKeys() {
+  const cur = currentKey();
+  const expected = expectedKeys(cur);
+  const inv = buildInventory({ sqlite: false });
+  const stale = [];
+  for (const f of inv.files) for (const k of f.keys) if (!expected.has(k) && k.length >= MIN_KEY_LEN) stale.push(k);
+  if (!stale.length) return { ok: true, removed: 0, remaining: 0 };
+  const forget = [...new Set(stale)];
+  scrubOnDisk({ inv, keep: [...expected], forget, refillKey: cur, flags: { noSqlite: true }, quiet: true });
+  return { ok: true, removed: stale.length, remaining: countStale(buildInventory({ sqlite: false }), cur) };
+}
+
+async function webPurgeKeys() {
+  await cmdPurge([], { keys: [], yes: true });
+  return { ok: true, remaining: countStale(buildInventory(), currentKey()) };
+}
+
+async function webLinkAgents(ids) {
+  const list = await agentList();
+  const chosen = (Array.isArray(ids) && ids.length) ? list.filter((a) => ids.includes(a.id)) : list.filter((a) => a.detected);
+  let n = 0;
+  const cfg = readJson(P.thConfig, {}) || {};
+  cfg.connected = { ...(cfg.connected || {}) };
+  for (const a of chosen) {
+    try { configureAgentFile(a.id); n++; cfg.connected[a.id] = true; } catch { /* skip */ }
+  }
+  try { writeAtomic(P.thConfig, () => `${JSON.stringify(cfg, null, 2)}\n`, false); } catch { /* best effort */ }
+  return { ok: true, linked: n };
+}
+
+async function webSetup() {
+  const r = await webLinkAgents(null);
+  try { await configureAgentsForProxy(); } catch { /* best effort */ }
+  return r;
+}
+
+async function webDoctorFix(id) {
+  if (id === 'proxy') return startProxyEngine();
+  if (id === 'config') { await configureAgentsForProxy(); return { ok: true }; }
+  if (id === 'leftovers') return webCleanKeys();
+  return { ok: false, code: 400, error: 'not fixable from here' };
+}
+
+async function webUpdateCheck() {
+  const cached = readUpdateCache();
+  let latest = cached && cached.latest ? String(cached.latest) : '';
+  if (!cached || Date.now() - cached.checked_at >= UPDATE_TTL_MS) {
+    try {
+      const api = process.env.TOKENHARBOR_UPDATE_API || 'https://api.github.com/repos/7sn-17/keyflow/releases/latest';
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 3000);
+      const res = await fetch(api, { headers: { 'user-agent': 'keyflow' }, signal: ctrl.signal });
+      clearTimeout(t);
+      if (res.ok) {
+        const j = await res.json();
+        const tag = j && typeof j.tag_name === 'string' ? j.tag_name.replace(/^v/, '') : '';
+        if (tag) { latest = tag; writeUpdateCache(tag); }
+      }
+    } catch { /* offline — fall back to the cache */ }
+  }
+  return { current: VERSION, latest: latest || null, available: !!latest && versionNewer(latest, VERSION) };
+}
+
+async function webUpdateApply() {
+  const url = process.env.TOKENHARBOR_INSTALL_URL || 'https://raw.githubusercontent.com/7sn-17/keyflow/main/install.sh';
+  try {
+    const child = spawn('bash', ['-c', `curl -fsSL ${JSON.stringify(url)} | bash`], { detached: true, stdio: 'ignore' });
+    child.unref();
+  } catch { return { ok: false, code: 500, error: 'could not start the installer' }; }
+  return { ok: true };
+}
+
+/** Start the proxy engine quietly for the panel (no TUI output). */
 async function startProxyEngine() {
   if (proxyRunning()) return { ok: true, already: true };
-  if (!currentKey() && !readWallet().length) {
-    return { ok: false, code: 409, error: 'No key installed — add one first.' };
-  }
+  if (!currentKey() && !readWallet().length) return { ok: false, code: 409, error: 'No key installed — add one first.' };
   const pid = await spawnProxyServer();
   if (!pid) return { ok: false, code: 502, error: `Could not start the proxy on ${PROXY_HOST}:${PROXY_PORT}.` };
   try { await configureAgentsForProxy(); } catch { /* the engine is what matters */ }
@@ -6318,38 +6490,77 @@ async function stopProxyEngine() {
   return { ok: true, stopped: !!pid };
 }
 
-async function handleWebApi(req, res, pathname) {
-  const method = req.method || 'GET';
-  try {
-    if (pathname === '/api/status' && method === 'GET') return webJson(res, 200, await webStatusPayload());
-    if (pathname === '/api/keys' && method === 'GET') return webJson(res, 200, { keys: await webKeysPayload() });
-    if (pathname === '/api/logs' && method === 'GET') return webJson(res, 200, { logs: webLogsPayload(10) });
+/** Restart only the engine listener; agent configs are left as they are. */
+async function restartProxyEngine() {
+  const pid = proxyRunning();
+  if (pid) {
+    stopProcess(pid);
+    try { fs.rmSync(P.proxyPid, { force: true }); } catch { /* gone */ }
+    try { fs.rmSync(P.proxyState, { force: true }); } catch { /* gone */ }
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  if (!currentKey() && !readWallet().length) return { ok: false, code: 409, error: 'No key installed — add one first.' };
+  const newPid = await spawnProxyServer();
+  if (!newPid) return { ok: false, code: 502, error: 'Could not restart the proxy.' };
+  return { ok: true, pid: newPid };
+}
 
-    if (pathname === '/api/proxy/start' && method === 'POST') {
-      const r = await startProxyEngine();
-      return webJson(res, r.ok ? 200 : (r.code || 400), r);
+async function handleWebApi(req, res, url) {
+  const method = req.method || 'GET';
+  const p = url.pathname;
+  const q = url.searchParams;
+  try {
+    if (method === 'GET' && p === '/api/state') return webJson(res, 200, await webStatePayload());
+    if (method === 'GET' && p === '/api/keys') return webJson(res, 200, { keys: await webKeysPayload() });
+    if (method === 'GET' && p === '/api/keys/detail') return webJson(res, 200, await webKeyDetail(q.get('id')));
+    if (method === 'GET' && p === '/api/logs') return webJson(res, 200, { logs: webLogsPayload(Number(q.get('limit')) || 200, q.get('status') || '') });
+    if (method === 'GET' && p === '/api/agents') return webJson(res, 200, { agents: await webAgentsPayload() });
+    if (method === 'GET' && p === '/api/doctor') return webJson(res, 200, await webDoctorPayload());
+    if (method === 'GET' && p === '/api/models') return webJson(res, 200, await webModelsPayload(q.get('key')));
+    if (method === 'GET' && p === '/api/audit') return webJson(res, 200, webAuditPayload());
+    if (method === 'GET' && p === '/api/settings') return webJson(res, 200, webSettingsPayload());
+    if (method === 'GET' && p === '/api/update/check') return webJson(res, 200, await webUpdateCheck());
+    if (method === 'GET' && p === '/api/backup/export') {
+      const payload = backupPayload();
+      const body = `${JSON.stringify(payload, null, 2)}\n`;
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'content-disposition': `attachment; filename="${backupFilename()}"`, 'cache-control': 'no-store' });
+      return res.end(body);
     }
-    if (pathname === '/api/proxy/stop' && method === 'POST') {
-      return webJson(res, 200, await stopProxyEngine());
-    }
-    if (pathname === '/api/keys/add' && method === 'POST') {
+
+    if (method !== 'POST') return webJson(res, 404, { ok: false, error: 'not found' });
+
+    if (p === '/api/proxy/start') { const r = await startProxyEngine(); return webJson(res, r.ok ? 200 : r.code || 400, r); }
+    if (p === '/api/proxy/stop') return webJson(res, 200, await stopProxyEngine());
+    if (p === '/api/proxy/restart') { const r = await restartProxyEngine(); return webJson(res, r.ok ? 200 : r.code || 400, r); }
+    if (p === '/api/setup') return webJson(res, 200, await webSetup());
+    if (p === '/api/update/apply') {
       const b = await readWebBody(req);
-      const r = await webAddKey(b.key);
-      return webJson(res, r.ok ? 200 : (r.code || 400), r);
+      if (!b || b.confirm !== true) return webJson(res, 400, { ok: false, error: 'confirmation required' });
+      const u = await webUpdateCheck();
+      if (!u.available) return webJson(res, 409, { ok: false, error: 'no newer version available' });
+      return webJson(res, 200, await webUpdateApply());
     }
-    if (pathname === '/api/keys/use' && method === 'POST') {
-      const b = await readWebBody(req);
-      const r = await webUseKey(b.id);
-      return webJson(res, r.ok ? 200 : (r.code || 400), r);
-    }
-    if (pathname === '/api/keys/remove' && method === 'POST') {
-      const b = await readWebBody(req);
-      const r = await webRemoveKey(b.id);
-      return webJson(res, r.ok ? 200 : (r.code || 400), r);
-    }
-    return webJson(res, 404, { ok: false, error: 'not found' });
+
+    const b = await readWebBody(req);
+    let r;
+    if (p === '/api/keys/add') r = await webAddKey(b.key);
+    else if (p === '/api/keys/use') r = await webUseKey(b.id);
+    else if (p === '/api/keys/remove') r = await webRemoveKey(b.id);
+    else if (p === '/api/keys/rename') r = webRenameKey(b.id, b.label);
+    else if (p === '/api/keys/refresh') r = await webRefreshKey(b.id || 'all');
+    else if (p === '/api/keys/check') r = await webCheckKey(b.id);
+    else if (p === '/api/keys/rotate') r = await webRotateKey(b.id, b.key);
+    else if (p === '/api/keys/import') r = webImportKeys(b.text);
+    else if (p === '/api/keys/verify') r = webVerifyPayload();
+    else if (p === '/api/keys/clean') r = webCleanKeys();
+    else if (p === '/api/keys/purge') r = b.confirm === 'purge' ? await webPurgeKeys() : { ok: false, code: 400, error: 'type "purge" to confirm' };
+    else if (p === '/api/agents/link') r = await webLinkAgents(b.ids);
+    else if (p === '/api/doctor/fix') r = await webDoctorFix(b.id);
+    else return webJson(res, 404, { ok: false, error: 'not found' });
+    return webJson(res, r.ok ? 200 : r.code || 400, r);
   } catch (e) {
-    return webJson(res, 500, { ok: false, error: String((e && e.message) || e) });
+    const code = e instanceof UserError ? 409 : 500;
+    return webJson(res, code, { ok: false, error: String((e && e.message) || e) });
   }
 }
 
@@ -6376,33 +6587,24 @@ function webListen(server, port, maxPort) {
 function runWebServer() {
   const server = http.createServer((req, res) => {
     res.setHeader('referrer-policy', 'no-referrer');
-    let pathname = '/';
-    try { pathname = new URL(req.url || '/', `http://${WEB_HOST}`).pathname; } catch { /* keep '/' */ }
+    let url;
+    try { url = new URL(req.url || '/', `http://${WEB_HOST}`); } catch { url = new URL('http://x/'); }
+    const pathname = url.pathname;
     if (req.method === 'GET' && (pathname === '/' || pathname === '/index.html')) {
-      res.writeHead(200, {
-        'content-type': 'text/html; charset=utf-8',
-        'cache-control': 'no-store',
-        'x-content-type-options': 'nosniff',
-      });
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' });
       return res.end(WEB_HTML);
     }
-    if (pathname.startsWith('/api/')) return handleWebApi(req, res, pathname);
+    if (pathname.startsWith('/api/')) return handleWebApi(req, res, url);
     res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
     return res.end('not found');
   });
-  server.on('clientError', (err, socket) => {
-    try { socket.end('HTTP/1.1 400 Bad Request\r\n\r\n'); } catch { /* gone */ }
-  });
+  server.on('clientError', (err, socket) => { try { socket.end('HTTP/1.1 400 Bad Request\r\n\r\n'); } catch { /* gone */ } });
   server.on('error', (e) => {
     try { fs.appendFileSync(P.proxyLog, `[${new Date().toISOString()}] web listen failed: ${e && e.message}\n`); } catch { /* gone */ }
     process.exit(1);
   });
-  process.on('uncaughtException', (e) => {
-    try { fs.appendFileSync(P.proxyLog, `[${new Date().toISOString()}] web: ${(e && e.message) || e}\n`); } catch { /* gone */ }
-  });
-  process.on('unhandledRejection', (e) => {
-    try { fs.appendFileSync(P.proxyLog, `[${new Date().toISOString()}] web: ${(e && (e.message || e)) || e}\n`); } catch { /* gone */ }
-  });
+  process.on('uncaughtException', (e) => { try { fs.appendFileSync(P.proxyLog, `[${new Date().toISOString()}] web: ${(e && e.message) || e}\n`); } catch { /* gone */ } });
+  process.on('unhandledRejection', (e) => { try { fs.appendFileSync(P.proxyLog, `[${new Date().toISOString()}] web: ${(e && (e.message || e)) || e}\n`); } catch { /* gone */ } });
   webListen(server, WEB_PORT, WEB_PORT_MAX)
     .then((port) => {
       fs.mkdirSync(path.dirname(P.webPid), { recursive: true });
@@ -6422,28 +6624,21 @@ function runWebServer() {
   return new Promise(() => {}); // stay up until a signal arrives
 }
 
-/** Start the detached dashboard and wait for it to answer; {pid,port} or zeros. */
+/** Start the detached panel and wait for it to answer; {pid,port} or zeros. */
 async function spawnWebServer() {
   let script;
   try { script = fs.realpathSync(process.argv[1]); } catch { script = process.argv[1]; }
   try { fs.rmSync(P.webState, { force: true }); } catch { /* gone */ }
   try { fs.rmSync(P.webPid, { force: true }); } catch { /* gone */ }
   let child;
-  try {
-    child = spawn(process.execPath, [script, 'web', '__serve'], { detached: true, stdio: 'ignore', env: process.env });
-  } catch {
-    return { pid: 0, port: 0 };
-  }
+  try { child = spawn(process.execPath, [script, 'web', '__serve'], { detached: true, stdio: 'ignore', env: process.env }); } catch { return { pid: 0, port: 0 }; }
   child.unref();
   const pid = child.pid;
   const deadline = Date.now() + 8000;
   while (Date.now() < deadline) {
     const st = readWebState();
     if (st && Number(st.port) && Number(st.pid) === pid) {
-      try {
-        const r = await fetch(`http://${WEB_HOST}:${st.port}/api/status`, { signal: AbortSignal.timeout(800) });
-        if (r.ok) return { pid, port: Number(st.port) };
-      } catch { /* not up yet */ }
+      try { const r = await fetch(`http://${WEB_HOST}:${st.port}/api/state`, { signal: AbortSignal.timeout(900) }); if (r.ok) return { pid, port: Number(st.port) }; } catch { /* not up yet */ }
     }
     if (!alive(pid)) return { pid: 0, port: 0 };
     await new Promise((r) => setTimeout(r, 150));
@@ -6452,7 +6647,7 @@ async function spawnWebServer() {
   return { pid: 0, port: 0 };
 }
 
-/** Open the dashboard in the platform browser. Returns the command used, or null. */
+/** Open the panel in the platform browser. Returns the command used, or null. */
 function openBrowser(url) {
   const isTermux = /com\.termux/.test(String(process.env.PREFIX || '')) || !!process.env.TERMUX_VERSION;
   const candidates = [];
@@ -6461,10 +6656,7 @@ function openBrowser(url) {
   candidates.push('xdg-open');
   if (!isTermux) candidates.push('termux-open-url');
   for (const cmd of candidates) {
-    try {
-      execFileSync(cmd, [url], { stdio: 'ignore', timeout: 4000 });
-      return cmd;
-    } catch { /* try the next opener */ }
+    try { execFileSync(cmd, [url], { stdio: 'ignore', timeout: 4000 }); return cmd; } catch { /* try the next opener */ }
   }
   return null;
 }
@@ -6503,26 +6695,24 @@ async function cmdWeb(args = []) {
     port = r.port;
   }
   const url = `http://${WEB_HOST}:${port}`;
-  // Only a real terminal earns a browser launch; piped runs just print the URL.
   const opener = OUT_TTY && sub !== 'open' ? openBrowser(url) : null;
   if (OUT_TTY) {
     centeredTitle('web dashboard');
     stepHead(1, 'server');
-    stepLine(already
-      ? `${dim(G.idle)} already running on ${accent(url)} ${dim(`(pid ${pid})`)}`
-      : `${green(G.ok)} running on ${accent(url)} ${dim(`(pid ${pid})`)}`);
+    stepLine(already ? `${dim(G.idle)} already running on ${accent(url)} ${dim(`(pid ${pid})`)}` : `${green(G.ok)} running on ${accent(url)} ${dim(`(pid ${pid})`)}`);
     stepLine(`${green(G.ok)} bound to ${WEB_HOST} — this machine only`);
     stepGap();
     stepHead(2, 'browser');
     stepLine(opener ? `${green(G.ok)} opened with ${dim(opener)}` : `${yellow('!')} open ${accent(url)} in your browser`);
     stepGap();
     stepHead(3, 'ready');
-    stepEnd(`${green(G.ok)} live dashboard · stop it with ${accent('kf web stop')}`);
+    stepEnd(`${green(G.ok)} live control panel · stop it with ${accent('kf web stop')}`);
   } else {
     console.log(url);
   }
   return 0;
 }
+
 
 function parseArgs(argv) {
   const flags = { yes: false, dryRun: false, connect: false, keepOld: false, keys: [], json: false };

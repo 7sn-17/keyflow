@@ -103,11 +103,12 @@ cd keyflow
   wallet health at a glance, with the active key in bright cyan. When the proxy
   is stopped it prints a one-line `→ Tip: run kf proxy start` nudge. Doctor checks
   the proxy and each agent's connection.
-- **Web dashboard** — `kf web` (menu item 6) opens a premium dark dashboard in
-  your browser: live stats, a big glowing start/stop toggle for the engine, every
-  key as a glass card with a quota bar and reset date, add/switch/remove without
-  the terminal, and a live traffic log. Served from Node's built-in `http` module
-  (no build step, no packages), bound to `127.0.0.1` only. `kf web stop` closes it.
+- **Web control panel** — `kf web` (menu item 6) opens the whole tool in your
+  browser: proxy control and live traffic, the full wallet (add, set active,
+  rename, refresh quotas, rotate, delete), doctor, agent linking, models, backup,
+  audit and update. The **Console** look — near-black, one accent, a desktop rail
+  and phone tabs. Served from Node's built-in `http` module (no build step, no
+  packages), bound to `127.0.0.1` only. `kf web stop` closes it.
 
 ## Screenshots
 

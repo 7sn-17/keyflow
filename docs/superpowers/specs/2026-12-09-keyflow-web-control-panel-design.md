@@ -171,8 +171,8 @@ from the gateway via `verifyKey`/`gatewayProbe`, fetched on demand and not store
 - **Proxy restart** — restart the engine listener only. Agent configs are left as-is;
   it does **not** rewrite configs or bounce opencode (that is Start's job).
 - **Doctor fix** — `proxy` → start the engine; `config` → re-point agents (setup);
-  `leftovers` → purge. "Active key" and "wallet depth" are not server-fixable: their
-  Fix button just opens the Keys view.
+  `leftovers` → clean stale copies. "Active key" and "wallet depth" are not
+  server-fixable: their Fix button just opens the Keys view.
 
 ## Visual system (Console)
 
