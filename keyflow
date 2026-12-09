@@ -64,7 +64,7 @@ const { execFileSync, spawn } = require('node:child_process');
 
 const HOME = os.homedir();
 const GATEWAY = (process.env.TOKENHARBOR_GATEWAY || 'https://tokenharbor.ai').replace(/\/+$/, '');
-const VERSION = '2.3.1';
+const VERSION = '2.3.2';
 
 // Piping into `head`/`less` closes stdout early; that is not an error.
 for (const stream of [process.stdout, process.stderr]) {
@@ -257,7 +257,8 @@ const ANSI = /\x1b\[[0-9;]*m/g;
 /**
  * Display width of one code point. Emoji and CJK glyphs take two terminal
  * cells; combining marks and joiners take none. This is what keeps the card
- * borders aligned when a title carries a `⚡` or `⛓`.
+ * borders aligned when a title carries a `⚡`. NB: `⛓` (U+26D3) is not
+ * emoji-presented and renders one cell wide, unlike `⚡` (U+26A1).
  */
 function charWidth(cp) {
   if (cp === 0) return 0;
@@ -280,8 +281,8 @@ function charWidth(cp) {
     (cp >= 0xfe30 && cp <= 0xfe6f) ||
     (cp >= 0xff00 && cp <= 0xff60) || // fullwidth forms
     (cp >= 0xffe0 && cp <= 0xffe6) ||
-    (cp >= 0x1f300 && cp <= 0x1faff) || // emoji
-    (cp >= 0x2600 && cp <= 0x26ff)      // misc symbols (⚡ ⛓ …)
+    (cp >= 0x1f300 && cp <= 0x1faff) || // emoji (always two cells)
+    cp === 0x26a1                        // ⚡ HIGH VOLTAGE is emoji-presented
   ) return 2;
   return 1;
 }
