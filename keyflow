@@ -64,7 +64,7 @@ const { execFileSync, spawn } = require('node:child_process');
 
 const HOME = os.homedir();
 const GATEWAY = (process.env.TOKENHARBOR_GATEWAY || 'https://tokenharbor.ai').replace(/\/+$/, '');
-const VERSION = '2.4.0';
+const VERSION = '2.5.0';
 
 // Piping into `head`/`less` closes stdout early; that is not an error.
 for (const stream of [process.stdout, process.stderr]) {
@@ -201,13 +201,40 @@ const TTY = OUT_TTY;
 const COLOR = TTY && !process.env.NO_COLOR && process.env.TERM !== 'dumb';
 const RICH = COLOR && /256|truecolor|24bit/i.test(`${process.env.TERM || ''} ${process.env.COLORTERM || ''}`);
 const UNI = !process.env.KF_ASCII;
-const COLS = Number(process.env.COLUMNS) || (OUT_TTY && process.stdout.columns) || 80;
+// Live terminal width. Recomputed on every screen render and on `resize`, so a
+// font-size change or a window resize reflows instead of overflowing.
+function liveCols() {
+  const real = OUT_TTY && Number(process.stdout.columns) > 0 ? Number(process.stdout.columns) : 0;
+  return real || Number(process.env.COLUMNS) || 80;
+}
+let COLS = liveCols();
 // A box must never outgrow the terminal. Leave ~4 columns of margin (Termux can
 // report a width off by one) and cap the box at 76 columns. Below 40 columns we
 // drop the box entirely — a border would eat the text.
-const NARROW = COLS < 40;
-const IN = Math.max(12, Math.min(76, COLS - 4)); // box width, borders included
-const W = IN + 2;                                 // total line width incl. the 2-space margin
+let NARROW = COLS < 40;
+let IN = Math.max(12, Math.min(76, COLS - 4)); // box width, borders included
+let W = IN + 2;                                 // total line width incl. the 2-space margin
+
+/** Recompute the layout from the live terminal width. Safe to call any time. */
+function refreshLayout() {
+  COLS = liveCols();
+  NARROW = COLS < 40;
+  IN = Math.max(12, Math.min(76, COLS - 4));
+  W = IN + 2;
+}
+
+// A screen registers a repaint while it waits for input; on a resize we clear
+// and redraw it at the new width, so the change is visible at once.
+let REPAINT = null;
+function setRepaint(fn) { REPAINT = fn; }
+if (OUT_TTY && typeof process.stdout.on === 'function') {
+  process.stdout.on('resize', () => {
+    refreshLayout();
+    if (REPAINT) {
+      try { process.stdout.write('\x1b[2J\x1b[H'); REPAINT(); } catch { /* screen gone */ }
+    }
+  });
+}
 
 // Diagnostics for tty problems. Off by default so normal output stays clean;
 // run `KF_DEBUG=1 kf` to see exactly what the process thinks it is attached to.
@@ -308,19 +335,38 @@ function padLeft(s, n) {
   return d > 0 ? ' '.repeat(d) + s : s;
 }
 
+/** Print a line, clipped to the terminal width so a long row never wraps. */
+function say(line) {
+  const s = String(line);
+  if (len(s) <= W) { console.log(s); return; }
+  let vis = 0;
+  let out = '';
+  const re = /\x1b\[[0-9;]*m|[\s\S]/gu;
+  let m;
+  while ((m = re.exec(s))) {
+    const t = m[0];
+    if (t[0] === '\x1b') { out += t; continue; }
+    if (vis + charWidth(t.codePointAt(0)) > W - 1) break;
+    out += t;
+    vis += charWidth(t.codePointAt(0));
+  }
+  console.log(`${out}…${COLOR ? '\x1b[0m' : ''}`);
+}
+
 /** Left margin + title on the left, quiet context on the right, then a rule. */
 function head(title, right = '') {
+  refreshLayout();
   const left = bold('KeyFlow') + dim(' · ') + String(title);
   const gap = IN - len(left) - len(right) - 2;
   console.log('');
-  if (gap > 0) console.log('  ' + left + ' '.repeat(gap) + dim(right));
-  else console.log('  ' + left);
+  if (gap > 0) say('  ' + left + ' '.repeat(gap) + dim(right));
+  else say('  ' + left);
   console.log('  ' + dim((UNI ? '─' : '-').repeat(IN)));
 }
 
 /** A label/value row on the shared grid. */
 function field(label, value) {
-  console.log(`  ${dim(pad(label, 12))}${value}`);
+  say(`  ${dim(pad(label, 12))}${value}`);
 }
 
 /** Allowance as a quantity you can read at a glance, not a number you decode. */
@@ -386,6 +432,7 @@ function quotaBar(left, width = 20, used = 100 - left) {
 
 /** A rounded panel: title on the left, quiet status on the right. */
 function panel(title, right = '') {
+  refreshLayout();
   console.log('');
   if (NARROW) {
     // too tight for a box — print a plain header so the right edge stays intact
@@ -411,6 +458,7 @@ function panel(title, right = '') {
 }
 
 function rule() {
+  refreshLayout();
   console.log(`  ${dim((UNI ? '─' : '-').repeat(IN))}`);
 }
 
@@ -427,8 +475,7 @@ const PIPE = UNI ? '──▶' : '-->';
  * pokes past the right edge). When there is no tty, fall back to COLS.
  */
 function proxyCols() {
-  const real = OUT_TTY && Number(process.stdout.columns) > 0 ? Number(process.stdout.columns) : 0;
-  return real || COLS;
+  return liveCols();
 }
 
 /**
@@ -669,10 +716,10 @@ function die(msg, code = 1) {
   process.exit(code);
 }
 
-function ok(msg) { console.log('  ' + green(G.ok) + ' ' + msg); }
-function warn(msg) { console.log('  ' + yellow('!') + ' ' + msg); }
-function info(msg) { console.log('  ' + dim(G.idle) + ' ' + msg); }
-function fail(msg) { console.log('  ' + red(G.no) + ' ' + msg); }
+function ok(msg) { say('  ' + green(G.ok) + ' ' + msg); }
+function warn(msg) { say('  ' + yellow('!') + ' ' + msg); }
+function info(msg) { say('  ' + dim(G.idle) + ' ' + msg); }
+function fail(msg) { say('  ' + red(G.no) + ' ' + msg); }
 
 function mask(k) {
   if (!k) return dim('<none>');
@@ -3129,18 +3176,20 @@ function quotaStatusText(q) {
   return `${q.left}% left`;
 }
 
-/** Status column, painted: red dead/empty, yellow unknown, tone for a live quota. */
+/** Status column, painted: red dead/empty, yellow unknown, tone for a live quota.
+ *  The glyph lives in the row's own mark column, so the text here is plain. */
 function quotaStatusPaint(q) {
   const kind = q && q.kind;
   const text = quotaStatusText(q);
-  if (kind === 'invalid' || kind === 'revoked') return red(`${G.no} ${text}`);
-  if (kind === 'timeout' || kind === 'error') return yellow(`! ${text}`);
-  if (isDead(q)) return red(`${G.no} ${text}`);
+  if (kind === 'invalid' || kind === 'revoked') return red(text);
+  if (kind === 'timeout' || kind === 'error') return yellow(text);
+  if (isDead(q)) return red(text);
   if (!q || !Number.isFinite(q.left)) return dim(text);
   return quotaTone(q.left, q.used)(text);
 }
 
 function renderKeys(entries, quotas, letters, cur) {
+  refreshLayout();
   panel('KeyFlow · my keys');
   console.log('');
   const tight = W < 75;
@@ -3175,16 +3224,17 @@ function renderKeys(entries, quotas, letters, cur) {
 }
 
 function printKeysPlain(entries, quotas, cur) {
+  refreshLayout();
   console.log('');
   console.log('  KeyFlow · my keys');
   console.log('');
   for (const e of entries) {
     const q = quotas.get(e.key) || {};
     const { word } = keyState(e, q, cur);
-    console.log(
+    const line =
       `  ${word.padEnd(9)} ${shortMask(e.key)}${e.label ? ` (${e.label})` : ''}  ` +
-        `${pad(quotaStatusText(q), 11)}  ${padLeft(resetCell(q, e), 12)}`
-    );
+      `${pad(quotaStatusText(q), 11)}  ${padLeft(resetCell(q, e), 12)}`;
+    console.log(len(line) > W ? fit(line, W) : line);
   }
   if (!entries.length) console.log('  none');
   console.log('');
@@ -3558,8 +3608,10 @@ async function keysScreen() {
     const entries = sortWallet(readWallet(), quotas, cur);
     const letters = assignLetters(entries);
     renderKeys(entries, quotas, letters, cur);
+    setRepaint(async () => { renderKeys(entries, quotas, letters, cur); process.stdout.write(`  ${accent(G.arrow)} `); });
 
     const line = await readLine(`  ${accent(G.arrow)} `);
+    setRepaint(null);
     if (line === null) return 'quit';
     const choice = line.trim().toLowerCase();
     if (!choice) continue;
@@ -4209,11 +4261,14 @@ function walletAverageLeft(entries) {
 
 /** One dashboard row: a coloured status dot, a label, then the value. */
 function dashRow(mark, label, value) {
-  console.log(`  ${mark} ${bold(pad(txt(label), 9))}${value}`);
+  const head = `  ${mark} ${bold(pad(txt(label), 9))}`;
+  const room = Math.max(1, W - len(head));
+  console.log(head + (len(value) > room ? fit(value, room) : value));
 }
 
 /** The main menu is a dashboard: proxy state on top, wallet health below. */
 async function renderMenu() {
+  refreshLayout();
   // Resolve the live active key *first*, then draw the whole menu in one
   // synchronous burst — so the screen never paints half a frame.
   const pid = proxyRunning();
@@ -4224,16 +4279,16 @@ async function renderMenu() {
   const cur = await currentOrProxyKey();
 
   panel('KeyFlow · Auto-Rotator');
-  const reqs = `${dim('Requests:')} ${stats.totalRequests} ${dim('·')} ${dim('Rotations:')} ${stats.totalRotations}`;
+  const counts = `${dim('⚡')}${stats.totalRequests}  ${dim('↻')}${stats.totalRotations}`;
   if (pid) {
-    dashRow(green(G.dot), 'Proxy', `${bold('Running')} ${dim(`(${PROXY_HOST}:${port})`)}   ${reqs}`);
+    dashRow(green(G.dot), 'Proxy', `${bold('Running')} ${dim('·')} ${PROXY_HOST}:${port}   ${counts}`);
   } else {
-    dashRow(red(G.ring), 'Proxy', `${red('Stopped')}   ${reqs}`);
+    dashRow(red(G.ring), 'Proxy', `${red('Stopped')}   ${counts}`);
   }
   dashRow(
     healthy > 0 ? green(G.dot) : red(G.ring),
     'Wallet',
-    `${green(`${healthy} healthy`)} ${dim('·')} ${red(`${exhausted} exhausted`)}    ${dim('Active:')} ${cur ? cyan(shortMask(cur)) : red('none')}`
+    `${green(`${healthy} up`)} ${dim('·')} ${red(`${exhausted} out`)}    ${dim('active')} ${cur ? cyan(shortMask(cur)) : red('none')}`
   );
   // First-run nudge: the rotation only exists while the engine is up.
   if (!pid) console.log(`  ${dim(`${G.to} Tip: run`)} ${bold('kf proxy start')} ${dim('to auto-rotate keys.')}`);
@@ -4241,7 +4296,12 @@ async function renderMenu() {
 
   rule();
   for (const [n, label, hint] of MENU) {
-    console.log(`  ${accent(bold(n))}  ${pad(txt(label), 20)} ${dim(txt(hint))}`);
+    const lead = `  ${accent(bold(n))}  `;
+    const room = Math.max(6, W - len(lead) - 1);
+    const name = len(txt(label)) > room ? fit(txt(label), room) : pad(txt(label), Math.min(20, room));
+    const withHint = `${lead}${name} ${dim(txt(hint))}`;
+    // At a narrow width the hint is dropped first; then the row simply fits.
+    console.log(len(withHint) <= W ? withHint : `${lead}${name}`);
   }
   rule();
   console.log(`  ${accent(bold('h'))}  ${pad('Help', 12)} ${accent(bold('q'))}  Quit`);
@@ -4387,6 +4447,74 @@ async function runMenuItem(n) {
   return dispatch(MENU_ITEM[n], [], parseArgs([]).flags);
 }
 
+/** True on a brand-new install: no active key, empty wallet, on a real tty. */
+function isFirstRun() {
+  if (process.env.KF_NO_ONBOARD === '1' || process.env.KF_TEST === '1') return false;
+  if (readWallet().length) return false;
+  if (currentKey()) return false;
+  return true;
+}
+
+/** The closing card: exactly what to run next, and which free model to pick. */
+function onboardingNextSteps(freeModel) {
+  refreshLayout();
+  const model = freeModel || 'a model ending in ":free"';
+  console.log('');
+  panel('KeyFlow · you are ready');
+  console.log('');
+  console.log(`  ${green(G.dot)} ${bold('Auto-rotator')} ${dim(`${PROXY_HOST}:${proxyListenPort()}`)}`);
+  if (currentKey()) console.log(`  ${green(G.dot)} ${bold('Active key')}   ${dim(shortMask(currentKey()))}`);
+  console.log('');
+  console.log(`  ${bold('Use it now:')}`);
+  console.log(`    ${accent('1')}  open your tool — e.g. ${bold('opencode')}`);
+  console.log(`    ${accent('2')}  inside it, run ${bold('/models')}`);
+  console.log(`    ${accent('3')}  choose ${bold(model)}`);
+  console.log('');
+  console.log(`  ${dim('Requests now rotate across your keys by themselves. Run')} ${bold('kf')} ${dim('for the menu anytime.')}`);
+  console.log('');
+}
+
+/**
+ * First-run wizard: take one key, bring the auto-rotator up, say exactly how to
+ * use it, and exit — so a new user lands in chat, not in a menu.
+ */
+async function onboarding() {
+  INTERACTIVE_MENU = true;
+  refreshLayout();
+  panel('KeyFlow · welcome');
+  console.log('');
+  console.log(`  ${bold('Let us get you running.')}`);
+  console.log(`  ${dim('Paste a Token Harbor key. It is checked first — a bad key never touches disk.')}`);
+  console.log('');
+
+  const key = await askKey('paste your KeyFlow key');
+  if (!key) {
+    info('cancelled — nothing was set up');
+    return 0;
+  }
+
+  console.log('');
+  console.log(`  ${dim(`checking ${mask(key)} …`)}`);
+  const pre = await preflight(key);
+  printSteps(pre.steps);
+  if (!pre.ok) {
+    console.log('');
+    fail('that key failed the checks — nothing was set up');
+    return 1;
+  }
+  const free = (pre.ids || []).find((id) => id.endsWith(':free')) || pre.model || null;
+
+  // Persist into the wallet, and as the active key when none is installed.
+  walletUpsert(key);
+  if (!currentKey()) setActiveKey(key);
+  ensureActiveInWallet();
+
+  console.log('');
+  await cmdProxyStart();
+  onboardingNextSteps(free);
+  return 0;
+}
+
 async function menu() {
   INTERACTIVE_MENU = true;
   // one probe: keeps the wallet's numbers current and spots a renewal
@@ -4398,7 +4526,9 @@ async function menu() {
   if (pending) await Promise.race([pending, new Promise((r) => setTimeout(r, 150))]);
   for (;;) {
     await renderMenu();
+    setRepaint(async () => { await renderMenu(); process.stdout.write(`  ${accent(G.arrow)} `); });
     const line = await readLine(`  ${accent(G.arrow)} `);
+    setRepaint(null);
     if (!TTY) process.stdout.write('\n');
     // null means the stream really ended (Ctrl-D) — the one non-keypress exit.
     if (line === null) return;
@@ -5905,20 +6035,20 @@ function helpShort() {
   head('key manager', 'the menu is all you need');
   console.log('');
   // The auto-rotator comes first: it is the tool now.
-  console.log(`  ${pad(accent('kf proxy start'), 16)} ${dim('start the auto-rotator (127.0.0.1:8080)')}`);
-  console.log(`  ${pad(accent('kf proxy status'), 16)} ${dim('check engine health')}`);
+  say(`  ${pad(accent('kf proxy start'), 16)} ${dim('start the auto-rotator (127.0.0.1:8080)')}`);
+  say(`  ${pad(accent('kf proxy status'), 16)} ${dim('check engine health')}`);
   console.log('');
-  console.log(`  ${pad(accent('kf'), 4)}  ${dim('open the menu')}   ${dim(`${G.back} run everything from here`)}`);
-  console.log(`  ${pad(accent('h'), 4)}  ${dim('this page')}`);
-  console.log(`  ${pad(accent('u'), 4)}  ${dim('update to the latest version')}`);
-  console.log(`  ${pad(accent('q'), 4)}  ${dim('quit')}`);
+  say(`  ${pad(accent('kf'), 4)}  ${dim('open the menu')}   ${dim(`${G.back} run everything from here`)}`);
+  say(`  ${pad(accent('h'), 4)}  ${dim('this page')}`);
+  say(`  ${pad(accent('u'), 4)}  ${dim('update to the latest version')}`);
+  say(`  ${pad(accent('q'), 4)}  ${dim('quit')}`);
   group('inside the menu');
-  for (const [n, label, hint] of MENU) console.log(`  ${pad(accent(n), 4)}  ${pad(txt(label), 22)} ${dim(txt(hint))}`);
+  for (const [n, label, hint] of MENU) say(`  ${pad(accent(n), 4)}  ${pad(txt(label), 22)} ${dim(txt(hint))}`);
   console.log('');
-  console.log(`  ${dim('or type a command directly — with or without the leading')} ${accent('kf')}${dim(':')}`);
-  console.log(`  ${dim('status · keys · doctor · purge · verify · agents …')}`);
+  say(`  ${dim('or type a command directly — with or without the leading')} ${accent('kf')}${dim(':')}`);
+  say(`  ${dim('status · keys · doctor · purge · verify · agents …')}`);
   console.log('');
-  console.log(`  ${dim('for scripts & advanced users')}  ${accent('kf help --all')}`);
+  say(`  ${dim('for scripts & advanced users')}  ${accent('kf help --all')}`);
 }
 
 /** Every direct subcommand — the long tail, for scripts. */
@@ -5971,11 +6101,11 @@ function usage(all = false) {
   ];
   for (const [g, list] of rows) {
     group(g);
-    for (const [cmd, hint] of list) console.log(`  ${pad(accent(cmd), 24)} ${dim(hint)}`);
+    for (const [cmd, hint] of list) say(`  ${pad(accent(cmd), 24)} ${dim(hint)}`);
   }
   console.log('');
-  console.log(`  ${dim('flags')}  --dry-run  --yes  --force  --connect  --keep-old  --no-history`);
-  console.log(`  ${dim('       ')} --no-sqlite  --no-refill  --keep-backups  --fresh  --all  --json`);
+  say(`  ${dim('flags')}  --dry-run  --yes  --force  --connect  --keep-old  --no-history`);
+  say(`  ${dim('       ')} --no-sqlite  --no-refill  --keep-backups  --fresh  --all  --json`);
 }
 
 /** Sent back when a command name is not one we know. */
@@ -6053,7 +6183,11 @@ async function dispatch(cmd, args, flags) {
       return cmdTestGlyphs();
     case undefined:
       // bare `kf` opens the menu; anything non-interactive gets the help page
-      return IN_TTY && OUT_TTY ? await menu() : usage();
+      if (!(IN_TTY && OUT_TTY)) return usage();
+      return isFirstRun() ? await onboarding() : await menu();
+    case 'onboard':
+    case 'welcome':
+      return await onboarding();
     case 'menu':
       return await menu();
     case 'help':

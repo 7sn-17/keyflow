@@ -25,8 +25,8 @@ the menu itself) can call the same code.
   ╭──────────────────────────────────────────────────────────────╮
   │  KeyFlow · Auto-Rotator                                      │
   ╰──────────────────────────────────────────────────────────────╯
-  ● Proxy    Running (127.0.0.1:8080)   Requests: 142 · Rotations: 3
-  ● Wallet   5 healthy · 3 exhausted    Active: thk_live_…K-n5
+  ● Proxy    Running · 127.0.0.1:8080   ⚡142  ↻3
+  ● Wallet   5 up · 3 out               active thk_live_…K-n5
   ──────────────────────────────────────────────────────────────
 
    1  Proxy Control        start, stop, or view live requests
@@ -43,12 +43,16 @@ the menu itself) can call the same code.
 
 The menu is a dashboard. The **Proxy** row leads with a green `●` while the
 engine is up (red `○` when stopped) and shows the listener plus the lifetime
-request/rotation counters (from `~/.keyflow/proxy-stats.json`). The
-**Wallet** row leads with a green `●` while any key is healthy, then counts
-`N healthy · M exhausted` and names the **Active** key in bright cyan. Health is
-read from each key's `last_used_pct` in `keys.json` — the same number My Keys
-shows — so a live 429 is written back and the two screens never disagree. The
-longer command tail lives behind `h` and `kf help --all`.
+counters as compact glyphs — `⚡` requests, `↻` rotations (from
+`~/.keyflow/proxy-stats.json`). The **Wallet** row leads with a green `●` while
+any key is healthy, then counts `N up · M out` and names the **active** key in
+bright cyan. Health is read from each key's `last_used_pct` in `keys.json` — the
+same number My Keys shows — so a live 429 is written back and the two screens
+never disagree. The longer command tail lives behind `h` and `kf help --all`.
+
+Every screen is width-aware: the layout re-reads the terminal width on each
+render **and on resize**, so a font-size change or a window resize reflows
+instead of overflowing, and no line ever wraps past the right edge.
 
 Inside the menu you can type a **number** or **any command name** — with or
 without the leading `kf`. The menu uses the **same dispatcher as the shell**, so
@@ -120,6 +124,13 @@ instead of watching it scroll past. `h` shows the short help page; `kf help --al
 lists every subcommand with its flags.
 
 ## Setup (the whole first run)
+
+On a fresh install, `kf` does not open the menu — it runs a short **welcome
+wizard**: paste one key, it is checked, the auto-rotator starts, and it prints
+exactly what to do next (open your tool, run `/models`, pick the free model).
+Then it exits so you start chatting. The wizard runs only when the wallet is
+empty; `kf menu` always opens the menu instead, and `kf setup` remains the
+command-line equivalent.
 
 ```
   KeyFlow · setup                                   key → tools → restart

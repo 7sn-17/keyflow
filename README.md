@@ -99,10 +99,15 @@ cd keyflow
   `s` switches the engine to a key instantly, with no restart. `kf proxy stop`
   restores (or removes) `opencode.json`.
 - **Proxy-centric dashboard** — the main menu shows proxy state (green running /
-  red stopped), lifetime request and rotation counts, and `N healthy · M exhausted`
-  wallet health at a glance, with the active key in bright cyan. When the proxy
-  is stopped it prints a one-line `→ Tip: run kf proxy start` nudge. Doctor checks
-  the proxy and each agent's connection.
+  red stopped), the lifetime counters as compact glyphs (`⚡` requests, `↻`
+  rotations), and `N up · M out` wallet health at a glance, with the active key in
+  bright cyan. When the proxy is stopped it prints a one-line `→ Tip: run kf proxy
+  start` nudge. Doctor checks the proxy and each agent's connection.
+- **Guided first run** — on a fresh install `kf` asks for one key, checks it,
+  starts the auto-rotator, and tells you exactly how to begin (`/models` → the
+  free route), then exits. No menu until you are set up; `kf menu` opens it anyway.
+- **Fits any terminal** — the dashboard re-reads the width on resize, so a
+  font-size change or a narrow window reflows instead of overflowing.
 ## Screenshots
 
 | Wallet | Doctor |
